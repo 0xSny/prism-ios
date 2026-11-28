@@ -314,8 +314,8 @@ final class HandoffService: ObservableObject {
             imageHeight: nil,
             filename: nil,
             fromDeviceName: syncEngine.deviceName,
-            createdAt: Date().timeIntervalSince1970 * 1000,
-            peerTaskJson: taskJson
+            peerTaskJson: taskJson,
+            createdAt: Date().timeIntervalSince1970 * 1000
         )
         guard let envelope = try? CryptoVault.encryptJSON(payload, encKey: encKey) else { return false }
 

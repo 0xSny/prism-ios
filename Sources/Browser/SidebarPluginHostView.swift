@@ -1398,7 +1398,9 @@ private struct SidebarPluginWebView: UIViewRepresentable {
                 let targetPlatform = (params["targetPlatform"] as? String) ?? "desktop"
                 Task {
                     let ok = await HandoffService.shared.pushPeerTask(taskJson: jsonStr, targetPlatform: targetPlatform, syncEngine: self.syncEngine)
-                    self.reply(id, ok: true, data: ["ok": ok, "taskId": ok ? taskId : NSNull(), "error": ok ? NSNull() : "Peer dispatch failed"])
+                    var out: [String: Any] = ["ok": ok]
+                    if ok { out["taskId"] = taskId } else { out["error"] = "Peer dispatch failed" }
+                    self.reply(id, ok: true, data: out)
                 }
 
             case "kernel.peer.pushInputToPeer":
@@ -1424,7 +1426,9 @@ private struct SidebarPluginWebView: UIViewRepresentable {
                 }
                 Task {
                     let ok = await HandoffService.shared.pushPeerTask(taskJson: jsonStr, targetPlatform: "desktop", syncEngine: self.syncEngine)
-                    self.reply(id, ok: true, data: ["ok": ok, "error": ok ? NSNull() : "Peer push failed"])
+                    var out: [String: Any] = ["ok": ok]
+                    if !ok { out["error"] = "Peer push failed" }
+                    self.reply(id, ok: true, data: out)
                 }
 
             default:
@@ -1467,7 +1471,7 @@ private struct SidebarPluginWebView: UIViewRepresentable {
                     if pUrl.scheme?.lowercased().hasPrefix("socks") == true {
                         cfg.proxyConfigurations = [ProxyConfiguration(socksv5Proxy: endpoint)]
                     } else {
-                        cfg.proxyConfigurations = [ProxyConfiguration(httpConnectProxy: endpoint, tlsOptions: nil)]
+                        cfg.proxyConfigurations = [ProxyConfiguration(httpCONNECTProxy: endpoint, tlsOptions: nil)]
                     }
                     activeSession = URLSession(configuration: cfg)
                 }
