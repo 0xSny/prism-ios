@@ -1944,7 +1944,7 @@ final class TabManager: NSObject, ObservableObject, WKNavigationDelegate, WKUIDe
         let recId = UUID()
         let fallbackName = url.lastPathComponent.isEmpty ? "download-\(Int(Date().timeIntervalSince1970))" : url.lastPathComponent
         let cleanName = (filename?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false) ? filename! : fallbackName
-        downloads.insert(DownloadRecord(id: recId, filename: cleanName, urlString: url.absoluteString, localURL: nil, status: .downloading, byteCount: 0, errorMessage: nil), at: 0)
+        downloads.insert(DownloadRecord(id: recId, filename: cleanName, sourceURL: url.absoluteString, localURL: nil, byteCount: 0, status: .downloading, errorMessage: nil, createdAt: Date().timeIntervalSince1970 * 1000), at: 0)
         showToast(L10n.t("开始下载：\(cleanName)", "Downloading: \(cleanName)"))
         do {
             let (tmpUrl, _) = try await URLSession.shared.download(for: req)

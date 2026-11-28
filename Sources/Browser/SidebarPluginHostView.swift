@@ -1320,14 +1320,17 @@ private struct SidebarPluginWebView: UIViewRepresentable {
 
             case "kernel.native.muxMedia":
                 guard requireKernelPerm("kernel.native", id: id) else { return }
-                let vUrl = URL(fileURLWithPath: params["videoPath"] as? String ?? "")
-                let aUrl = URL(fileURLWithPath: params["audioPath"] as? String ?? "")
-                let outPath = params["outputPath"] as? String ?? FileManager.default.temporaryDirectory.appendingPathComponent("prism-mux-\(UUID().uuidString).mp4").path
-                let outUrl = URL(fileURLWithPath: outPath)
+                let rawV = params["videoPath"] as? String ?? (params["videoUrl"] as? String ?? "")
+                let rawA = params["audioPath"] as? String ?? (params["audioUrl"] as? String ?? "")
+                guard let vUrl = URL(string: rawV) ?? Optional(URL(fileURLWithPath: rawV)) else {
+                    return reply(id, ok: true, data: ["ok": false, "engine": "avfoundation", "error": "Invalid videoUrl"])
+                }
+                let aUrl: URL? = rawA.isEmpty ? nil : (URL(string: rawA) ?? URL(fileURLWithPath: rawA))
+                let outName = (params["outputFilename"] as? String) ?? URL(fileURLWithPath: (params["outputPath"] as? String) ?? "muxed.mp4").lastPathComponent
                 Task {
-                    let res = await PluginMediaMuxer.mux(videoURL: vUrl, audioURL: aUrl, outputURL: outUrl)
-                    var out: [String: Any] = ["ok": res.ok, "engine": res.engine]
-                    if let op = res.outputPath { out["outputPath"] = op }
+                    let res = await PluginMediaMuxer.mux(videoUrl: vUrl, audioUrl: aUrl, headers: params["headers"] as? [String: String], outputFilename: outName)
+                    var out: [String: Any] = ["ok": res.ok, "engine": "avfoundation"]
+                    if let fp = res.filePath { out["outputPath"] = fp }
                     if let err = res.error { out["error"] = err }
                     self.reply(id, ok: true, data: out)
                 }
@@ -1336,21 +1339,33 @@ private struct SidebarPluginWebView: UIViewRepresentable {
                 guard requireKernelPerm("kernel.native", id: id) else { return }
                 let sql = params["sql"] as? String ?? ""
                 let sqlParams = params["params"] as? [Any] ?? []
-                let res = PluginSqliteStore.shared.exec(profileId: profile.id, pluginId: plugin.id, sql: sql, params: sqlParams)
-                reply(id, ok: true, data: res)
+                do {
+                    let res = try PluginSqliteStore.shared.exec(profileId: profile.id, pluginId: plugin.id, sql: sql, params: sqlParams)
+                    reply(id, ok: true, data: res)
+                } catch {
+                    reply(id, ok: true, data: ["ok": false, "changes": 0, "error": error.localizedDescription])
+                }
 
             case "kernel.native.sqlite.query":
                 guard requireKernelPerm("kernel.native", id: id) else { return }
                 let sql = params["sql"] as? String ?? ""
                 let sqlParams = params["params"] as? [Any] ?? []
-                let res = PluginSqliteStore.shared.query(profileId: profile.id, pluginId: plugin.id, sql: sql, params: sqlParams)
-                reply(id, ok: true, data: res)
+                do {
+                    let res = try PluginSqliteStore.shared.query(profileId: profile.id, pluginId: plugin.id, sql: sql, params: sqlParams)
+                    reply(id, ok: true, data: res)
+                } catch {
+                    reply(id, ok: true, data: ["ok": false, "rows": [], "error": error.localizedDescription])
+                }
 
             case "kernel.native.sqlite.batch":
                 guard requireKernelPerm("kernel.native", id: id) else { return }
                 let statements = params["statements"] as? [[String: Any]] ?? []
-                let res = PluginSqliteStore.shared.batch(profileId: profile.id, pluginId: plugin.id, statements: statements)
-                reply(id, ok: true, data: res)
+                do {
+                    let res = try PluginSqliteStore.shared.batch(profileId: profile.id, pluginId: plugin.id, statements: statements)
+                    reply(id, ok: true, data: res)
+                } catch {
+                    reply(id, ok: true, data: ["ok": false, "results": 0, "error": error.localizedDescription])
+                }
 
             case "kernel.peer.listDevices":
                 guard requireKernelPerm("kernel.peer", id: id) else { return }
@@ -1452,7 +1467,7 @@ private struct SidebarPluginWebView: UIViewRepresentable {
                     if pUrl.scheme?.lowercased().hasPrefix("socks") == true {
                         cfg.proxyConfigurations = [ProxyConfiguration(socksv5Proxy: endpoint)]
                     } else {
-                        cfg.proxyConfigurations = [ProxyConfiguration(httpConnectProxy: endpoint)]
+                        cfg.proxyConfigurations = [ProxyConfiguration(httpConnectProxy: endpoint, tlsOptions: nil)]
                     }
                     activeSession = URLSession(configuration: cfg)
                 }

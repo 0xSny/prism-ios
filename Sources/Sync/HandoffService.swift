@@ -3,6 +3,7 @@ import UIKit
 
 @MainActor
 final class HandoffService: ObservableObject {
+    static let shared = HandoffService()
     @Published var latestIncoming: HandoffPayload?
     @Published var lastPushedAt: Date?
     @Published var isForegroundActive: Bool = true

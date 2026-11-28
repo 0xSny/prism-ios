@@ -346,6 +346,7 @@ struct HandoffPayload: Identifiable, Codable, Equatable {
         imageHeight: Int? = nil,
         filename: String? = nil,
         fromDeviceName: String? = nil,
+        peerTaskJson: String? = nil,
         createdAt: Double = Date().timeIntervalSince1970 * 1000
     ) {
         self.id = id
@@ -361,6 +362,7 @@ struct HandoffPayload: Identifiable, Codable, Equatable {
         self.imageHeight = imageHeight
         self.filename = filename
         self.fromDeviceName = fromDeviceName
+        self.peerTaskJson = peerTaskJson
         self.createdAt = createdAt
     }
 
