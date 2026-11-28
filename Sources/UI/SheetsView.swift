@@ -1426,6 +1426,7 @@ struct UserscriptsSheetView: View {
     @Environment(\.dismiss) private var dismiss
 
     @State private var segment = 0
+    @State private var showUserscriptsCompat = false
     @State private var activePlugin: SidebarPluginItem?
     @State private var showingEditor = false
     @State private var editorError: String?
@@ -1480,36 +1481,45 @@ struct UserscriptsSheetView: View {
     var body: some View {
         NavigationStack {
             List {
-                Section {
-                    Picker("", selection: $segment) {
-                        Text(L10n.t("Prism 插件 (\(syncEngine.sidebarPlugins.count))", "Prism Plugins (\(syncEngine.sidebarPlugins.count))")).tag(0)
-                        Text(L10n.t("油猴脚本 (\(syncEngine.userscripts.count))", "Userscripts (\(syncEngine.userscripts.count))")).tag(1)
+                if !syncEngine.userscripts.isEmpty || showUserscriptsCompat {
+                    Section {
+                        Picker("", selection: $segment) {
+                            Text(L10n.t("Prism 扩展 (\(syncEngine.sidebarPlugins.count))", "Extensions (\(syncEngine.sidebarPlugins.count))")).tag(0)
+                            Text(L10n.t("篡改猴 (\(syncEngine.userscripts.count))", "Tampermonkey (\(syncEngine.userscripts.count))")).tag(1)
+                        }
+                        .pickerStyle(.segmented)
+                        .listRowInsets(EdgeInsets(top: 6, leading: 12, bottom: 6, trailing: 12))
                     }
-                    .pickerStyle(.segmented)
-                    .listRowInsets(EdgeInsets(top: 6, leading: 12, bottom: 6, trailing: 12))
                 }
 
                 if segment == 0 {
-                    Section {
-                        Label(
-                            L10n.t(
-                                "Prism 自有 .prism.html 插件与电脑端零知识加密双向同步，点击即可运行，按隔离环境独立开关。",
-                                "Prism .prism.html plugins sync encrypted with Desktop. Tap any plugin to run."
-                            ),
-                            systemImage: "sparkles"
-                        )
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
+                    if !tabManager.activeTabMenuCommands.isEmpty {
+                        Section(L10n.t("当前页脚本命令", "Page Script Commands")) {
+                            ForEach(tabManager.activeTabMenuCommands) { cmd in
+                                Button {
+                                    tabManager.invokeUserscriptMenuCommand(cmd.menuId)
+                                    dismiss()
+                                } label: {
+                                    HStack {
+                                        Text(cmd.caption)
+                                            .foregroundStyle(.primary)
+                                        Spacer()
+                                        Text(cmd.scriptName)
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                }
+                            }
+                        }
                     }
-
                     if syncEngine.sidebarPlugins.isEmpty {
                         Section {
-                            Text(L10n.t("暂无 Prism 插件，点击右上角 + 粘贴 .prism.html 或等待电脑端同步。", "No Prism plugins yet. Tap + to paste .prism.html or sync from Desktop."))
+                            Text(L10n.t("暂无扩展程序，点击右上角 + 粘贴 .prism.html 或等待电脑端同步。", "No extensions yet. Tap + to paste .prism.html or sync from Desktop."))
                                 .font(.subheadline)
                                 .foregroundStyle(.secondary)
                         }
                     } else {
-                        Section(L10n.t("已安装 Prism 插件", "Installed Prism Plugins")) {
+                        Section(L10n.t("已安装扩展", "Installed Extensions")) {
                             ForEach(syncEngine.sidebarPlugins) { pl in
                                 let profileDisabled = pl.disabledProfileIds?.contains(activeProfileId) == true
                                 VStack(alignment: .leading, spacing: 8) {
@@ -1517,8 +1527,26 @@ struct UserscriptsSheetView: View {
                                         Text((pl.manifest.icon?.isEmpty == false) ? pl.manifest.icon! : "🧩")
                                             .font(.title3)
                                         VStack(alignment: .leading, spacing: 2) {
-                                            Text(pl.manifest.name)
-                                                .font(.headline)
+                                            HStack(spacing: 6) {
+                                                Text(pl.manifest.name)
+                                                    .font(.headline)
+                                                if pl.manifest.permissions.contains(where: { $0.hasPrefix("kernel.") }) {
+                                                    Button {
+                                                        syncEngine.setSidebarPluginKernelGrant(id: pl.id, granted: !(pl.kernelGranted == true))
+                                                    } label: {
+                                                        Text(pl.kernelGranted == true
+                                                            ? L10n.t("⚡ 内核已授权", "⚡ Kernel On")
+                                                            : L10n.t("🔒 内核未授权", "🔒 Kernel Off"))
+                                                            .font(.caption2.weight(.semibold))
+                                                            .padding(.horizontal, 6)
+                                                            .padding(.vertical, 2)
+                                                            .background(pl.kernelGranted == true ? Color.orange.opacity(0.18) : Color.secondary.opacity(0.14))
+                                                            .foregroundStyle(pl.kernelGranted == true ? Color.orange : Color.secondary)
+                                                            .clipShape(Capsule())
+                                                    }
+                                                    .buttonStyle(.plain)
+                                                }
+                                            }
                                             Text("v\(pl.manifest.version) · \(pl.manifest.permissions.joined(separator: ", "))")
                                                 .font(.caption)
                                                 .foregroundStyle(.secondary)
@@ -1571,6 +1599,25 @@ struct UserscriptsSheetView: View {
                                     }
                                 }
                                 .padding(.vertical, 4)
+                            }
+                        }
+                    }
+
+                    if syncEngine.userscripts.isEmpty && !showUserscriptsCompat {
+                        Section {
+                            Button {
+                                showUserscriptsCompat = true
+                                segment = 1
+                            } label: {
+                                HStack {
+                                    Label(L10n.t("可选兼容：篡改猴脚本 (.user.js)", "Optional Compat: Tampermonkey (.user.js)"), systemImage: "puzzlepiece.extension")
+                                        .font(.footnote)
+                                        .foregroundStyle(.secondary)
+                                    Spacer()
+                                    Image(systemName: "chevron.right")
+                                        .font(.caption2)
+                                        .foregroundStyle(.tertiary)
+                                }
                             }
                         }
                     }
@@ -1645,7 +1692,7 @@ struct UserscriptsSheetView: View {
                     }
                 }
             }
-            .navigationTitle(L10n.t("Prism 插件中心", "Prism Plugins"))
+            .navigationTitle(L10n.t("扩展程序", "Extensions"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {

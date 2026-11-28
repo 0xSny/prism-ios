@@ -1364,6 +1364,15 @@ final class SyncEngine: ObservableObject {
         notifyScopeDirty("plugins")
     }
 
+    func setSidebarPluginKernelGrant(id: String, granted: Bool) {
+        guard let idx = sidebarPlugins.firstIndex(where: { $0.id == id }) else { return }
+        sidebarPlugins[idx].kernelGranted = granted
+        sidebarPlugins[idx].updatedAt = Date().timeIntervalSince1970 * 1000
+        onSidebarPluginsChanged?()
+        saveLocalCache()
+        notifyScopeDirty("plugins")
+    }
+
     func toggleSidebarPlugin(id: String) {
         guard let idx = sidebarPlugins.firstIndex(where: { $0.id == id }) else { return }
         sidebarPlugins[idx].enabled.toggle()

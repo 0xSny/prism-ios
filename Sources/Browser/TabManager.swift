@@ -217,6 +217,8 @@ final class TabManager: NSObject, ObservableObject, WKNavigationDelegate, WKUIDe
         }
     }
     @Published var downloads: [DownloadRecord] = []
+    @Published var activeTabMenuCommands: [UserscriptMenuCommand] = []
+    private var menuCommandsByTabId: [String: [UserscriptMenuCommand]] = [:]
 
     weak var syncEngine: SyncEngine?
     weak var handoffService: HandoffService?
@@ -769,6 +771,7 @@ final class TabManager: NSObject, ObservableObject, WKNavigationDelegate, WKUIDe
         ucc.add(bridgeHandler, name: "prismBridge")
         ucc.add(bridgeHandler, name: "prismTopColor")
         ucc.add(bridgeHandler, contentWorld: .defaultClient, name: "prismGmBridge")
+        ucc.add(bridgeHandler, contentWorld: .page, name: "prismGmBridge")
         configureUserScripts(on: ucc, profile: profile, initialURL: URL(string: tab.urlString))
         AdBlockManager.shared.apply(to: ucc, enabled: adblockEnabled && profile.fingerprint.blockTrackers)
 
@@ -1657,6 +1660,8 @@ final class TabManager: NSObject, ObservableObject, WKNavigationDelegate, WKUIDe
     func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
         if let tab = tabs.first(where: { $0.webView === webView }) {
             tab.topBackdropColor = nil
+            menuCommandsByTabId.removeValue(forKey: tab.id.uuidString)
+            if tab.id == activeTabId { activeTabMenuCommands = [] }
         }
         applyWebDarkAppearance(to: webView, url: webView.url)
         syncWebViewState(webView)
@@ -1919,11 +1924,63 @@ final class TabManager: NSObject, ObservableObject, WKNavigationDelegate, WKUIDe
         }
     }
 
+    func invokeUserscriptMenuCommand(_ menuId: String) {
+        guard let wv = activeTab?.webView else { return }
+        let idData = (try? JSONSerialization.data(withJSONObject: [menuId])) ?? Data("[\"\"]".utf8)
+        let idArr = String(data: idData, encoding: .utf8) ?? "[\"\"]"
+        let js = "window.__prismGmMenuInvoke && window.__prismGmMenuInvoke((\(idArr))[0]);"
+        wv.evaluateJavaScript(js, in: nil, in: .defaultClient, completionHandler: nil)
+        wv.evaluateJavaScript(js, in: nil, in: .page, completionHandler: nil)
+    }
+
+    func enqueueDirectDownload(url: URL, profileId: String, filename: String?, headers: [String: String]?, referer: String?) async -> (ok: Bool, downloadId: String?, error: String?) {
+        var req = URLRequest(url: url)
+        if let headers {
+            for (k, v) in headers { req.setValue(v, forHTTPHeaderField: k) }
+        }
+        if let referer, !referer.isEmpty {
+            req.setValue(referer, forHTTPHeaderField: "Referer")
+        }
+        let recId = UUID()
+        let fallbackName = url.lastPathComponent.isEmpty ? "download-\(Int(Date().timeIntervalSince1970))" : url.lastPathComponent
+        let cleanName = (filename?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false) ? filename! : fallbackName
+        downloads.insert(DownloadRecord(id: recId, filename: cleanName, urlString: url.absoluteString, localURL: nil, status: .downloading, byteCount: 0, errorMessage: nil), at: 0)
+        showToast(L10n.t("开始下载：\(cleanName)", "Downloading: \(cleanName)"))
+        do {
+            let (tmpUrl, _) = try await URLSession.shared.download(for: req)
+            let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first ?? FileManager.default.temporaryDirectory
+            let dir = docs.appendingPathComponent("Downloads", isDirectory: true)
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            let dest = dir.appendingPathComponent(cleanName)
+            try? FileManager.default.removeItem(at: dest)
+            try FileManager.default.moveItem(at: tmpUrl, to: dest)
+            if let idx = downloads.firstIndex(where: { $0.id == recId }) {
+                downloads[idx].status = .completed
+                downloads[idx].localURL = dest
+                if let attrs = try? FileManager.default.attributesOfItem(atPath: dest.path), let size = attrs[.size] as? NSNumber {
+                    downloads[idx].byteCount = size.int64Value
+                }
+            }
+            showToast(L10n.t("下载完成：\(cleanName)", "Downloaded: \(cleanName)"))
+            return (true, recId.uuidString, nil)
+        } catch {
+            if let idx = downloads.firstIndex(where: { $0.id == recId }) {
+                downloads[idx].status = .failed
+                downloads[idx].errorMessage = error.localizedDescription
+            }
+            return (false, recId.uuidString, error.localizedDescription)
+        }
+    }
+
     private func handleUserscriptBridgeMessage(_ message: WKScriptMessage) {
         guard let body = message.body as? [String: Any],
               let action = body["action"] as? String,
               let scriptId = body["scriptId"] as? String,
               let profileId = body["profileId"] as? String else { return }
+        guard let tok = body["token"] as? String,
+              UserscriptRuntime.shared.isValidBridgeToken(tok, scriptId: scriptId) else {
+            return
+        }
 
         switch action {
         case "setValue":
@@ -1948,6 +2005,51 @@ final class TabManager: NSObject, ObservableObject, WKNavigationDelegate, WKUIDe
             let title = (body["title"] as? String) ?? ""
             let msg = title.isEmpty ? text : "\(title): \(text)"
             if !msg.isEmpty { showToast(msg) }
+        case "registerMenuCommand":
+            guard let menuId = body["menuId"] as? String,
+                  let caption = body["caption"] as? String,
+                  let wv = message.webView,
+                  let tab = tabs.first(where: { $0.webView === wv }) else { return }
+            let scriptName = (body["scriptName"] as? String) ?? ""
+            let accessKey = body["accessKey"] as? String
+            let tid = tab.id.uuidString
+            var list = menuCommandsByTabId[tid] ?? []
+            let entry = UserscriptMenuCommand(tabId: tid, scriptId: scriptId, scriptName: scriptName, menuId: menuId, caption: caption, accessKey: accessKey)
+            if let idx = list.firstIndex(where: { $0.menuId == menuId }) { list[idx] = entry } else { list.append(entry) }
+            menuCommandsByTabId[tid] = list
+            if tab.id == activeTabId { activeTabMenuCommands = list }
+        case "unregisterMenuCommand":
+            guard let menuId = body["menuId"] as? String,
+                  let wv = message.webView,
+                  let tab = tabs.first(where: { $0.webView === wv }) else { return }
+            let tid = tab.id.uuidString
+            var list = menuCommandsByTabId[tid] ?? []
+            list.removeAll { $0.menuId == menuId }
+            menuCommandsByTabId[tid] = list
+            if tab.id == activeTabId { activeTabMenuCommands = list }
+        case "download":
+            guard let reqId = body["reqId"] as? String,
+                  let rawUrl = body["url"] as? String,
+                  let url = URL(string: rawUrl),
+                  let scheme = url.scheme?.lowercased(),
+                  scheme == "http" || scheme == "https" else { return }
+            let fname = body["name"] as? String
+            let headers = body["headers"] as? [String: String]
+            let referer = body["referer"] as? String
+            weak var targetWebView = message.webView
+            Task { @MainActor in
+                let res = await self.enqueueDirectDownload(url: url, profileId: profileId, filename: fname, headers: headers, referer: referer)
+                var payload: [String: Any] = ["ok": res.ok]
+                if let did = res.downloadId { payload["downloadId"] = did }
+                if let err = res.error { payload["error"] = err }
+                guard let jsonData = try? JSONSerialization.data(withJSONObject: payload),
+                      let jsonStr = String(data: jsonData, encoding: .utf8),
+                      let reqIdData = try? JSONSerialization.data(withJSONObject: [reqId]),
+                      let reqIdArrStr = String(data: reqIdData, encoding: .utf8) else { return }
+                let js = "window.__prismGmXhrCallback && window.__prismGmXhrCallback(\(reqIdArrStr)[0], \(jsonStr));"
+                targetWebView?.evaluateJavaScript(js, in: nil, in: .defaultClient, completionHandler: nil)
+                targetWebView?.evaluateJavaScript(js, in: nil, in: .page, completionHandler: nil)
+            }
         case "xhr":
             guard let reqId = body["reqId"] as? String,
                   let rawUrl = body["url"] as? String,

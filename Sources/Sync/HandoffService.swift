@@ -292,6 +292,58 @@ final class HandoffService: ObservableObject {
         )
     }
 
+    func pushPeerTask(taskJson: String, targetPlatform: String = "desktop", title: String? = nil, syncEngine: SyncEngine) async -> Bool {
+        guard let token = syncEngine.currentToken,
+              let encKey = syncEngine.currentEncKey,
+              let endpoint = URL(string: "\(syncEngine.serverUrl)/api/handoff/push") else {
+            return false
+        }
+        let payloadId = UUID().uuidString
+        let payload = HandoffPayload(
+            id: payloadId,
+            kind: "peer-task",
+            type: "peer-task",
+            targetPlatform: targetPlatform,
+            title: title ?? "Peer Task",
+            url: nil,
+            videoSeconds: nil,
+            text: nil,
+            imageDataUrl: nil,
+            imageWidth: nil,
+            imageHeight: nil,
+            filename: nil,
+            fromDeviceName: syncEngine.deviceName,
+            createdAt: Date().timeIntervalSince1970 * 1000,
+            peerTaskJson: taskJson
+        )
+        guard let envelope = try? CryptoVault.encryptJSON(payload, encKey: encKey) else { return false }
+
+        var req = URLRequest(url: endpoint)
+        req.httpMethod = "POST"
+        req.timeoutInterval = 15.0
+        req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try? JSONSerialization.data(withJSONObject: [
+            "id": payloadId,
+            "kind": "clipboard",
+            "type": "clipboard",
+            "targetPlatform": targetPlatform,
+            "iv": envelope.iv,
+            "ciphertext": envelope.ciphertext,
+            "tag": envelope.tag,
+        ])
+        do {
+            let (_, resp) = try await URLSession.shared.data(for: req)
+            if let http = resp as? HTTPURLResponse, http.statusCode == 200 {
+                lastPushedAt = Date()
+                return true
+            }
+        } catch {
+            return false
+        }
+        return false
+    }
+
     func push(
         kind: String,
         title: String?,
@@ -416,9 +468,25 @@ final class HandoffService: ObservableObject {
                     } else if payload.kind.isEmpty {
                         payload.kind = item.kind ?? item.type ?? "tab"
                     }
+                    payload.fromDeviceId = item.fromDeviceId
                     payload.fromDeviceName = item.fromDeviceName ?? payload.fromDeviceName
                     if item.createdAt > 0 {
                         payload.createdAt = item.createdAt
+                    }
+                    if payload.kind == "peer-task", let jsonStr = payload.peerTaskJson,
+                       let taskData = jsonStr.data(using: .utf8),
+                       let taskObj = try? JSONSerialization.jsonObject(with: taskData) as? [String: Any],
+                       let action = taskObj["action"] as? String {
+                        let taskPayload = taskObj["payload"] as? [String: Any] ?? [:]
+                        if action == "host:push-input", let text = taskPayload["text"] as? String {
+                            UIPasteboard.general.string = text
+                        }
+                        NotificationCenter.default.post(
+                            name: Notification.Name("PrismPeerTaskIncoming"),
+                            object: nil,
+                            userInfo: ["action": action, "payload": taskPayload, "fromDeviceName": payload.fromDeviceName ?? ""]
+                        )
+                        continue
                     }
                     if newestIncoming == nil || payload.createdAt >= newestIncoming!.createdAt {
                         newestIncoming = payload

@@ -13,8 +13,8 @@ jobs:
   build-ios:
     runs-on: macos-15-intel
     env:
-      APP_VERSION: "1.1.7"
-      BUILD_NUMBER: "1107"
+      APP_VERSION: "1.1.8"
+      BUILD_NUMBER: "1108"
       BUNDLE_ID: "com.zzaoo.prism.mobile"
     steps:
       - name: Checkout repository
@@ -86,7 +86,7 @@ jobs:
                     "size": ${IPA_SIZE},
                     "minOSVersion": "17.0",
                     "downloadURL": "https://prism.zzaoo.com/releases/Prism-${APP_VERSION}.ipa",
-                    "localizedDescription": "v${APP_VERSION}：升级 Prism 自有插件标准 (Spec v2.1)，支持 .prism.html 原生面板、PC ⇄ iOS 加密云同步、无损传图与内置 UI Kit，并保留油猴脚本兼容。"
+                    "localizedDescription": "v${APP_VERSION}：升级 Prism 自有插件标准 (Spec v3.0)，新增双层内核特权门禁、原生 SQLite3 WAL+FTS5、AVFoundation 音视频混流、iOS 17+ 单次请求代理与 PC ⇄ iOS 加密任务接力。"
                   }
                 ]
               }

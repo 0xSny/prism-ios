@@ -209,6 +209,7 @@ struct UserscriptMeta: Codable, Equatable, Sendable {
     var resources: [String: String]
     var runAt: String // "document-start" | "document-body" | "document-end" | "document-idle"
     var noFrames: Bool
+    var injectInto: String?
     var platforms: [String]? // ["desktop", "ios"]
     var downloadURL: String?
     var updateURL: String?
@@ -234,14 +235,29 @@ struct SidebarPluginManifest: Codable, Equatable, Sendable {
     var author: String?
     var icon: String?
     var permissions: [String]
+    var kernelReason: String?
     var platforms: [String]?
     var hostPermissions: [String]?
     var contextMenus: [String]?
+    var urlMatches: [String]?
+    var shortcut: String?
+}
+
+struct UserscriptMenuCommand: Identifiable, Equatable, Sendable {
+    var id: String { menuId }
+    var tabId: String
+    var scriptId: String
+    var scriptName: String
+    var menuId: String
+    var caption: String
+    var accessKey: String?
 }
 
 struct SidebarPluginItem: Identifiable, Codable, Equatable, Sendable {
     var id: String
     var enabled: Bool
+    var pinned: Bool? = nil
+    var kernelGranted: Bool? = nil
     var disabledProfileIds: [String]?
     var manifest: SidebarPluginManifest
     var html: String
@@ -307,11 +323,13 @@ struct HandoffPayload: Identifiable, Codable, Equatable {
     var imageWidth: Int?
     var imageHeight: Int?
     var filename: String?
+    var fromDeviceId: String?
     var fromDeviceName: String?
+    var peerTaskJson: String?
     var createdAt: Double
 
     enum CodingKeys: String, CodingKey {
-        case id, kind, type, targetPlatform, title, url, videoSeconds, text, imageDataUrl, imageWidth, imageHeight, filename, fromDeviceName, createdAt
+        case id, kind, type, targetPlatform, title, url, videoSeconds, text, imageDataUrl, imageWidth, imageHeight, filename, fromDeviceId, fromDeviceName, peerTaskJson, createdAt
     }
 
     init(

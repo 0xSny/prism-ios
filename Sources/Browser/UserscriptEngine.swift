@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import WebKit
 
@@ -20,6 +21,7 @@ enum UserscriptMetaParser {
         var icon: String?
         var runAt = "document-idle"
         var noFrames = false
+        var injectInto: String?
         var downloadURL: String?
         var updateURL: String?
         var homepageURL: String?
@@ -81,6 +83,9 @@ enum UserscriptMetaParser {
                     if validRunAt.contains(val) { runAt = val }
                 case "noframes":
                     noFrames = true
+                case "inject-into":
+                    let low = val.lowercased()
+                    if low == "page" || low == "content" || low == "auto" { injectInto = low }
                 case "downloadurl":
                     if !val.isEmpty { downloadURL = val }
                 case "updateurl":
@@ -122,6 +127,7 @@ enum UserscriptMetaParser {
             resources: resources,
             runAt: runAt,
             noFrames: noFrames,
+            injectInto: injectInto,
             platforms: platforms,
             downloadURL: downloadURL,
             updateURL: updateURL,
@@ -351,9 +357,87 @@ enum AnyCodableValue: Codable {
     }
 }
 
+final class UserscriptAssetCache {
+    static let shared = UserscriptAssetCache()
+    private let cacheDir: URL
+    private let lock = NSLock()
+
+    private init() {
+        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        cacheDir = base.appendingPathComponent("PrismUserscriptCache", isDirectory: true)
+        try? FileManager.default.createDirectory(at: cacheDir, withIntermediateDirectories: true)
+    }
+
+    private func hashKey(_ url: String) -> String {
+        let digest = SHA256.hash(data: Data(url.utf8))
+        return digest.map { String(format: "%02x", $0) }.joined()
+    }
+
+    func cachedText(for url: String) -> String? {
+        let file = cacheDir.appendingPathComponent("\(hashKey(url)).txt")
+        return try? String(contentsOf: file, encoding: .utf8)
+    }
+
+    func cachedDataUrl(for url: String) -> String? {
+        let file = cacheDir.appendingPathComponent("\(hashKey(url)).dataurl")
+        return try? String(contentsOf: file, encoding: .utf8)
+    }
+
+    func prefetchAssets(for scripts: [UserscriptItem]) {
+        for item in scripts where item.enabled {
+            for reqUrl in item.meta.requires.prefix(10) where reqUrl.hasPrefix("http") {
+                if cachedText(for: reqUrl) != nil { continue }
+                guard let url = URL(string: reqUrl) else { continue }
+                Task.detached {
+                    guard let (data, _) = try? await URLSession.shared.data(from: url),
+                          data.count <= 1_500_000,
+                          let text = String(data: data, encoding: .utf8) else { return }
+                    let file = self.cacheDir.appendingPathComponent("\(self.hashKey(reqUrl)).txt")
+                    try? text.write(to: file, atomically: true, encoding: .utf8)
+                }
+            }
+            for (_, resUrl) in item.meta.resources.prefix(10) where resUrl.hasPrefix("http") {
+                if cachedDataUrl(for: resUrl) != nil { continue }
+                guard let url = URL(string: resUrl) else { continue }
+                Task.detached {
+                    guard let (data, resp) = try? await URLSession.shared.data(from: url),
+                          data.count <= 1_500_000 else { return }
+                    let mime = resp.mimeType ?? "application/octet-stream"
+                    if let text = String(data: data, encoding: .utf8),
+                       (mime.hasPrefix("text/") || mime.contains("json") || mime.contains("javascript") || mime.contains("svg")) {
+                        let tFile = self.cacheDir.appendingPathComponent("\(self.hashKey(resUrl)).txt")
+                        try? text.write(to: tFile, atomically: true, encoding: .utf8)
+                    }
+                    let dataUrl = "data:\(mime);base64,\(data.base64EncodedString())"
+                    let dFile = self.cacheDir.appendingPathComponent("\(self.hashKey(resUrl)).dataurl")
+                    try? dataUrl.write(to: dFile, atomically: true, encoding: .utf8)
+                }
+            }
+        }
+    }
+}
+
 final class UserscriptRuntime {
     static let shared = UserscriptRuntime()
+    private var validBridgeTokens: [String: String] = [:] // token -> scriptId
+    private let tokenLock = NSLock()
     private init() {}
+
+    func isValidBridgeToken(_ token: String?, scriptId: String) -> Bool {
+        guard let token, !token.isEmpty else { return false }
+        tokenLock.lock()
+        defer { tokenLock.unlock() }
+        return validBridgeTokens[token] == scriptId
+    }
+
+    private func issueToken(for scriptId: String) -> String {
+        let tok = UUID().uuidString.replacingOccurrences(of: "-", with: "")
+        tokenLock.lock()
+        validBridgeTokens[tok] = scriptId
+        tokenLock.unlock()
+        return tok
+    }
 
     func buildWKUserScripts(
         scripts: [UserscriptItem],
@@ -361,6 +445,7 @@ final class UserscriptRuntime {
         urlString: String
     ) -> [WKUserScript] {
         guard !scripts.isEmpty else { return [] }
+        UserscriptAssetCache.shared.prefetchAssets(for: scripts)
         var result: [WKUserScript] = []
 
         for item in scripts {
@@ -371,12 +456,14 @@ final class UserscriptRuntime {
                 continue
             }
 
-            let isMainWorld = item.meta.grants.count == 1 && item.meta.grants[0] == "none"
-            let world: WKContentWorld = isMainWorld ? .page : .defaultClient
+            let isMainNone = item.meta.grants.count == 1 && item.meta.grants[0] == "none"
+            let isPageBridged = !isMainNone && (item.meta.injectInto == "page" || (item.meta.injectInto != "content" && item.meta.grants.contains("unsafeWindow")))
+            let world: WKContentWorld = (isMainNone || isPageBridged) ? .page : .defaultClient
             let injectionTime: WKUserScriptInjectionTime = (item.meta.runAt == "document-start" || item.meta.runAt == "document-body")
                 ? .atDocumentStart
                 : .atDocumentEnd
-            let wrapped = wrapExecutionCode(item: item, profileId: profileId, isMainWorld: isMainWorld)
+            let bridgeToken = issueToken(for: item.id)
+            let wrapped = wrapExecutionCode(item: item, profileId: profileId, isMainWorld: isMainNone, isPageBridged: isPageBridged, bridgeToken: bridgeToken)
             result.append(WKUserScript(
                 source: wrapped,
                 injectionTime: injectionTime,
@@ -387,7 +474,7 @@ final class UserscriptRuntime {
         return result
     }
 
-    private func wrapExecutionCode(item: UserscriptItem, profileId: String, isMainWorld: Bool) -> String {
+    private func wrapExecutionCode(item: UserscriptItem, profileId: String, isMainWorld: Bool, isPageBridged: Bool = false, bridgeToken: String?) -> String {
         let infoDict: [String: Any] = [
             "script": [
                 "name": item.meta.name,
@@ -447,19 +534,48 @@ final class UserscriptRuntime {
         let initialStorage = UserscriptStorageStore.shared.getAll(profileId: profileId, scriptId: item.id)
         let storageData = (try? JSONSerialization.data(withJSONObject: initialStorage)) ?? Data("{}".utf8)
         let storageJson = String(data: storageData, encoding: .utf8) ?? "{}"
+        var resolvedResources: [String: [String: String]] = [:]
+        for (rName, rUrl) in item.meta.resources {
+            var entry: [String: String] = [:]
+            if let t = UserscriptAssetCache.shared.cachedText(for: rUrl) { entry["text"] = t }
+            if let d = UserscriptAssetCache.shared.cachedDataUrl(for: rUrl) { entry["dataUrl"] = d }
+            resolvedResources[rName] = entry
+        }
+        let resCacheData = (try? JSONSerialization.data(withJSONObject: resolvedResources)) ?? Data("{}".utf8)
+        let resCacheJson = String(data: resCacheData, encoding: .utf8) ?? "{}"
         let resourcesData = (try? JSONSerialization.data(withJSONObject: item.meta.resources)) ?? Data("{}".utf8)
         let resourcesJson = String(data: resourcesData, encoding: .utf8) ?? "{}"
+        let requireCode = item.meta.requires.compactMap { UserscriptAssetCache.shared.cachedText(for: $0) }.joined(separator: "\n;\n")
         let scriptIdJson = (try? JSONSerialization.data(withJSONObject: [item.id])).flatMap { String(data: $0, encoding: .utf8) } ?? "[\"\"]"
+        let scriptNameJson = (try? JSONSerialization.data(withJSONObject: [item.meta.name])).flatMap { String(data: $0, encoding: .utf8) } ?? "[\"Script\"]"
         let profileIdJson = (try? JSONSerialization.data(withJSONObject: [profileId])).flatMap { String(data: $0, encoding: .utf8) } ?? "[\"default\"]"
+        let tokenJson = (try? JSONSerialization.data(withJSONObject: [bridgeToken ?? ""])).flatMap { String(data: $0, encoding: .utf8) } ?? "[\"\"]"
+        let trustedTypesShim = (!isPageBridged) ? """
+          try {
+            if (window.trustedTypes && window.trustedTypes.createPolicy) {
+              const __tt = window.trustedTypes.defaultPolicy || window.trustedTypes.createPolicy('prism-us-' + Math.random().toString(36).slice(2,8), { createHTML: s => String(s), createScript: s => String(s), createScriptURL: s => String(s) });
+              const __toH = v => (typeof v === 'string' && __tt && __tt.createHTML) ? __tt.createHTML(v) : v;
+              const __ih = Object.getOwnPropertyDescriptor(Element.prototype, 'innerHTML');
+              if (__ih && __ih.set) Object.defineProperty(Element.prototype, 'innerHTML', { configurable: true, get: __ih.get, set(v) { return __ih.set.call(this, __toH(v)); } });
+            }
+          } catch {}
+        """ : ""
 
         return """
         (function() {
           'use strict';
           const __scriptId = \(scriptIdJson)[0];
+          const __scriptName = \(scriptNameJson)[0];
           const __profileId = \(profileIdJson)[0];
+          const __bridgeToken = \(tokenJson)[0];
           const __store = Object.assign(Object.create(null), \(storageJson));
+          const __resCache = \(resCacheJson);
+          const __rawRes = \(resourcesJson);
           const __listeners = new Map();
+          const __menuCbs = new Map();
           let __listenerSeq = 0;
+          let __menuSeq = 0;
+          \(trustedTypesShim)
 
           if (!window.__prismGmXhrCallbacks) {
             window.__prismGmXhrCallbacks = new Map();
@@ -470,10 +586,18 @@ final class UserscriptRuntime {
               cb(payload);
             };
           }
+          window.__prismGmMenuInvoke = window.__prismGmMenuInvoke || function(menuId) {
+            for (const fn of (window.__prismGmMenuHandlers || [])) { try { fn(menuId); } catch {} }
+          };
+          window.__prismGmMenuHandlers = window.__prismGmMenuHandlers || [];
+          window.__prismGmMenuHandlers.push((menuId) => {
+            const cb = __menuCbs.get(menuId);
+            if (typeof cb === 'function') { try { cb(); } catch {} }
+          });
 
           const __post = (action, payload) => {
             try {
-              window.webkit?.messageHandlers?.prismGmBridge?.postMessage(Object.assign({ action, scriptId: __scriptId, profileId: __profileId }, payload || {}));
+              window.webkit?.messageHandlers?.prismGmBridge?.postMessage(Object.assign({ action, scriptId: __scriptId, profileId: __profileId, token: __bridgeToken }, payload || {}));
             } catch {}
           };
 
@@ -539,13 +663,40 @@ final class UserscriptRuntime {
           };
           const GM_getResourceText = (name) => {
             try {
-              const map = \(resourcesJson);
-              const val = map[name];
+              if (__resCache[name] && typeof __resCache[name].text === 'string') return __resCache[name].text;
+              const val = __rawRes[name];
               return val && val.startsWith('text:') ? val.slice(5) : '';
             } catch { return ''; }
           };
-          const GM_registerMenuCommand = () => 0;
-          const GM_unregisterMenuCommand = () => {};
+          const GM_getResourceURL = (name) => {
+            try {
+              if (__resCache[name] && typeof __resCache[name].dataUrl === 'string') return __resCache[name].dataUrl;
+              const val = __rawRes[name];
+              return val && /^https?:|^data:/i.test(val) ? val : '';
+            } catch { return ''; }
+          };
+          const GM_registerMenuCommand = (caption, onClick, accessKey) => {
+            const menuId = __scriptId + '::m' + (++__menuSeq);
+            if (typeof onClick === 'function') __menuCbs.set(menuId, onClick);
+            __post('registerMenuCommand', { scriptName: __scriptName, menuId, caption: String(caption ?? 'Command'), accessKey: accessKey ? String(accessKey) : '' });
+            return menuId;
+          };
+          const GM_unregisterMenuCommand = (menuId) => {
+            const k = String(menuId ?? '');
+            __menuCbs.delete(k);
+            __post('unregisterMenuCommand', { menuId: k });
+          };
+          const GM_download = (urlOrDetails, maybeName) => {
+            const d = typeof urlOrDetails === 'string' ? { url: urlOrDetails, name: maybeName } : Object.assign({}, urlOrDetails || {});
+            if (!d.url) { try { d.onerror && d.onerror({ error: 'Invalid URL' }); } catch {} return { abort: () => {} }; }
+            const reqId = 'dl_' + Math.random().toString(36).slice(2) + Date.now();
+            window.__prismGmXhrCallbacks.set(reqId, (res) => {
+              if (res && res.ok) { try { d.onload && d.onload(res); } catch {} }
+              else { try { d.onerror && d.onerror(res || { error: 'Download failed' }); } catch {} }
+            });
+            __post('download', { reqId, url: String(d.url), name: d.name ? String(d.name) : null, headers: d.headers || {}, referer: location.href });
+            return { abort: () => { window.__prismGmXhrCallbacks.delete(reqId); } };
+          };
           const GM_log = (...args) => { console.log('[Prism Userscript]', ...args); };
           const GM_xmlhttpRequest = (details) => {
             if (!details || !details.url) {
@@ -597,7 +748,7 @@ final class UserscriptRuntime {
               method: details.method || 'GET',
               url: String(details.url),
               headers: details.headers && typeof details.headers === 'object' ? details.headers : {},
-              data: details.data !== undefined && details.data !== null ? String(details.data) : nil,
+              data: details.data !== undefined && details.data !== null ? String(details.data) : null,
               timeout: typeof details.timeout === 'number' ? details.timeout : 15000,
               responseType: details.responseType || 'text',
               anonymous: Boolean(details.anonymous),
@@ -610,11 +761,23 @@ final class UserscriptRuntime {
             setValue: (k, v) => { GM_setValue(k, v); return Promise.resolve(); },
             deleteValue: (k) => { GM_deleteValue(k); return Promise.resolve(); },
             listValues: () => Promise.resolve(GM_listValues()),
+            addValueChangeListener: (k, cb) => Promise.resolve(GM_addValueChangeListener(k, cb)),
+            removeValueChangeListener: (id) => { GM_removeValueChangeListener(id); return Promise.resolve(); },
             addStyle: (css) => Promise.resolve(GM_addStyle(css)),
             openInTab: (url, opts) => Promise.resolve(GM_openInTab(url, opts)),
             setClipboard: (data) => { GM_setClipboard(data); return Promise.resolve(); },
             notification: (a, b) => { GM_notification(a, b); return Promise.resolve(); },
-            registerMenuCommand: (c, fn) => Promise.resolve(GM_registerMenuCommand(c, fn)),
+            getResourceText: (n) => Promise.resolve(GM_getResourceText(n)),
+            getResourceUrl: (n) => Promise.resolve(GM_getResourceURL(n)),
+            getResourceURL: (n) => Promise.resolve(GM_getResourceURL(n)),
+            registerMenuCommand: (c, fn, ak) => Promise.resolve(GM_registerMenuCommand(c, fn, ak)),
+            unregisterMenuCommand: (id) => { GM_unregisterMenuCommand(id); return Promise.resolve(); },
+            download: (a, b) => new Promise((resolve, reject) => {
+              GM_download(typeof a === 'string' ? { url: a, name: b, onload: resolve, onerror: reject } : Object.assign({}, a, {
+                onload: (r) => { a.onload && a.onload(r); resolve(r); },
+                onerror: (e) => { a.onerror && a.onerror(e); reject(e); },
+              }));
+            }),
             xmlHttpRequest: (details) => new Promise((resolve, reject) => {
               GM_xmlhttpRequest(Object.assign({}, details, {
                 onload: (res) => { details.onload && details.onload(res); resolve(res); },
@@ -623,6 +786,7 @@ final class UserscriptRuntime {
             }),
           };
           try {
+        \(requireCode)
         \(item.code)
           } catch (err) {
             console.error('[Prism Userscript Error]', GM_info.script.name, err);
