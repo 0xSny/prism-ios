@@ -99,14 +99,14 @@ final class PluginSqliteStore {
         while sqlite3_step(stmt) == SQLITE_ROW {
             var row: [String: Any] = [:]
             for i in 0..<colCount {
-                let name = String(cString: sqlite3_column_name(stmt, i))
+                let name = sqlite3_column_name(stmt, i).map { String(cString: $0) } ?? "col_\(i)"
                 switch sqlite3_column_type(stmt, i) {
                 case SQLITE_INTEGER:
                     row[name] = Int(sqlite3_column_int64(stmt, i))
                 case SQLITE_FLOAT:
                     row[name] = sqlite3_column_double(stmt, i)
                 case SQLITE_TEXT:
-                    row[name] = String(cString: sqlite3_column_text(stmt, i))
+                    row[name] = sqlite3_column_text(stmt, i).map { String(cString: $0) } ?? ""
                 default:
                     row[name] = NSNull()
                 }

@@ -349,6 +349,12 @@ private struct SidebarPluginWebView: UIViewRepresentable {
         context.coordinator.profile = profile
     }
 
+    static func dismantleUIView(_ uiView: WKWebView, coordinator: Coordinator) {
+        uiView.configuration.userContentController.removeScriptMessageHandler(forName: "prismPluginBridge")
+        uiView.stopLoading()
+        coordinator.webView = nil
+    }
+
     private func buildInjectedHtml() -> String {
         let kernelGranted = plugin.kernelGranted == true
         let metaObj: [String: Any] = [
@@ -680,12 +686,59 @@ private struct SidebarPluginWebView: UIViewRepresentable {
             return true
         }
 
+        private static func sanitizeJSONValue(_ value: Any) -> Any {
+            if value is NSNull {
+                return NSNull()
+            }
+            if let n = value as? NSNumber {
+                if CFGetTypeID(n) == CFBooleanGetTypeID() {
+                    return n.boolValue
+                }
+                let d = n.doubleValue
+                return d.isFinite ? n : NSNull()
+            }
+            if let b = value as? Bool {
+                return b
+            }
+            if let s = value as? String {
+                return s
+            }
+            if let u = value as? UUID {
+                return u.uuidString
+            }
+            if let url = value as? URL {
+                return url.absoluteString
+            }
+            if let date = value as? Date {
+                return date.timeIntervalSince1970 * 1000.0
+            }
+            if let arr = value as? [Any] {
+                return arr.map { sanitizeJSONValue($0) }
+            }
+            if let dict = value as? [String: Any] {
+                var out: [String: Any] = [:]
+                for (k, v) in dict {
+                    out[k] = sanitizeJSONValue(v)
+                }
+                return out
+            }
+            let mirror = Mirror(reflecting: value)
+            if mirror.displayStyle == .optional {
+                if let child = mirror.children.first {
+                    return sanitizeJSONValue(child.value)
+                }
+                return NSNull()
+            }
+            return String(describing: value)
+        }
+
         private func reply(_ id: String, ok: Bool, data: Any? = nil, error: String? = nil, code: String? = nil) {
             var res: [String: Any] = ["ok": ok]
-            if let data { res["data"] = data }
+            if let data { res["data"] = Self.sanitizeJSONValue(data) }
             if let error { res["error"] = error }
             if let code { res["code"] = code }
-            guard let jsonData = try? JSONSerialization.data(withJSONObject: res),
+            guard JSONSerialization.isValidJSONObject(res),
+                  let jsonData = try? JSONSerialization.data(withJSONObject: res),
                   let jsonStr = String(data: jsonData, encoding: .utf8),
                   let idData = try? JSONSerialization.data(withJSONObject: [id]),
                   let idArr = String(data: idData, encoding: .utf8) else { return }
@@ -780,7 +833,7 @@ private struct SidebarPluginWebView: UIViewRepresentable {
                 guard hasPerm("tabs.read") else { return reply(id, ok: false, error: "Permission tabs.read denied") }
                 Task { @MainActor in
                     if let t = self.tabManager.activeTab {
-                        self.reply(id, ok: true, data: ["id": t.id, "title": t.title, "url": t.urlString, "profileId": t.profileId])
+                        self.reply(id, ok: true, data: ["id": t.id.uuidString, "title": t.title, "url": t.urlString, "profileId": t.profileId])
                     } else {
                         self.reply(id, ok: true, data: NSNull())
                     }
@@ -791,7 +844,7 @@ private struct SidebarPluginWebView: UIViewRepresentable {
                 Task { @MainActor in
                     let list = self.tabManager.tabs
                         .filter { $0.profileId == self.profile.id }
-                        .map { ["id": $0.id, "title": $0.title, "url": $0.urlString, "profileId": $0.profileId] }
+                        .map { ["id": $0.id.uuidString, "title": $0.title, "url": $0.urlString, "profileId": $0.profileId] }
                     self.reply(id, ok: true, data: list)
                 }
 
@@ -1283,7 +1336,8 @@ private struct SidebarPluginWebView: UIViewRepresentable {
                 }
                 let fname = (params["filename"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
                 let finalName = (fname?.isEmpty == false ? fname! : (dlUrl.lastPathComponent.isEmpty ? "download.bin" : dlUrl.lastPathComponent))
-                let docsDir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
+                let docsDir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
+                    ?? FileManager.default.temporaryDirectory
                 let outUrl = docsDir.appendingPathComponent(finalName)
                 let resumeIfExists = (params["resumeIfExists"] as? Bool) ?? true
                 let existingBytes: Int64 = (resumeIfExists && FileManager.default.fileExists(atPath: outUrl.path))
@@ -1388,10 +1442,11 @@ private struct SidebarPluginWebView: UIViewRepresentable {
                     "fromPlatform": "ios",
                     "targetPlatform": params["targetPlatform"] as? String ?? "desktop",
                     "action": params["action"] as? String ?? "",
-                    "payload": params["payload"] ?? [:],
+                    "payload": Self.sanitizeJSONValue(params["payload"] ?? [:]),
                     "createdAt": Int(Date().timeIntervalSince1970 * 1000),
                 ]
-                guard let jsonData = try? JSONSerialization.data(withJSONObject: taskObj),
+                guard JSONSerialization.isValidJSONObject(taskObj),
+                      let jsonData = try? JSONSerialization.data(withJSONObject: taskObj),
                       let jsonStr = String(data: jsonData, encoding: .utf8) else {
                     return reply(id, ok: true, data: ["ok": false, "error": "Failed to serialize task"])
                 }
@@ -1465,9 +1520,14 @@ private struct SidebarPluginWebView: UIViewRepresentable {
                 guard hasPerm("kernel.session") && plugin.kernelGranted == true else {
                     return reply(id, ok: false, error: "Kernel permission kernel.session requires explicit user authorization", code: "ERR_KERNEL_PERMISSION_LOCKED")
                 }
-                if #available(iOS 17.0, *), let pUrl = URL(string: proxyRule), let host = pUrl.host, let port = pUrl.port {
+                if #available(iOS 17.0, *),
+                   let pUrl = URL(string: proxyRule),
+                   let host = pUrl.host,
+                   let port = pUrl.port,
+                   let rawPort = UInt16(exactly: port),
+                   let nwPort = NWEndpoint.Port(rawValue: rawPort) {
                     let cfg = URLSessionConfiguration.ephemeral
-                    let endpoint = NWEndpoint.hostPort(host: NWEndpoint.Host(host), port: NWEndpoint.Port(integerLiteral: UInt16(port)))
+                    let endpoint = NWEndpoint.hostPort(host: NWEndpoint.Host(host), port: nwPort)
                     if pUrl.scheme?.lowercased().hasPrefix("socks") == true {
                         cfg.proxyConfigurations = [ProxyConfiguration(socksv5Proxy: endpoint)]
                     } else {
@@ -1485,15 +1545,15 @@ private struct SidebarPluginWebView: UIViewRepresentable {
                     if let b64 = field["base64"] as? String, let fileData = Data(base64Encoded: b64) {
                         let fname = (field["filename"] as? String) ?? "blob"
                         let ctype = (field["contentType"] as? String) ?? "application/octet-stream"
-                        bodyData.append("--\(boundary)\r\nContent-Disposition: form-data; name=\"\(name)\"; filename=\"\(fname)\"\r\nContent-Type: \(ctype)\r\n\r\n".data(using: .utf8)!)
+                        bodyData.append(Data("--\(boundary)\r\nContent-Disposition: form-data; name=\"\(name)\"; filename=\"\(fname)\"\r\nContent-Type: \(ctype)\r\n\r\n".utf8))
                         bodyData.append(fileData)
-                        bodyData.append("\r\n".data(using: .utf8)!)
+                        bodyData.append(Data("\r\n".utf8))
                     } else {
                         let val = (field["value"] as? String) ?? ""
-                        bodyData.append("--\(boundary)\r\nContent-Disposition: form-data; name=\"\(name)\"\r\n\r\n\(val)\r\n".data(using: .utf8)!)
+                        bodyData.append(Data("--\(boundary)\r\nContent-Disposition: form-data; name=\"\(name)\"\r\n\r\n\(val)\r\n".utf8))
                     }
                 }
-                bodyData.append("--\(boundary)--\r\n".data(using: .utf8)!)
+                bodyData.append(Data("--\(boundary)--\r\n".utf8))
                 req.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
                 req.httpBody = bodyData
             } else if let b64 = params["bodyBase64"] as? String, let bin = Data(base64Encoded: b64) {
