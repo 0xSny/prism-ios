@@ -1,5 +1,6 @@
 import SwiftUI
 import UIKit
+import UserNotifications
 
 @MainActor
 final class PrismHostingController<Content: View>: UIHostingController<Content> {
@@ -64,8 +65,15 @@ final class PrismAppStateContainer {
         syncEngine.onRemotePortableSettings = { [weak tabManager] remote in
             tabManager?.applyRemotePortableSettings(remote)
         }
+        syncEngine.onProfilesChanged = { [weak tabManager] in
+            tabManager?.handleProfilesChanged()
+        }
         syncEngine.onUserscriptsChanged = { [weak tabManager] in
             tabManager?.reapplyUserscriptsToAllTabs()
+        }
+        syncEngine.onSidebarPluginsChanged = { [weak tabManager] in
+            tabManager?.reapplyUserscriptsToAllTabs()
+            tabManager?.reapplyPluginNetRulesToAllTabs()
         }
         Task {
             await AdBlockManager.shared.prepareRules()
@@ -77,7 +85,22 @@ final class PrismAppStateContainer {
 }
 
 @main
-final class PrismAppDelegate: UIResponder, UIApplicationDelegate {
+final class PrismAppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterDelegate {
+    func application(
+        _ application: UIApplication,
+        didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil
+    ) -> Bool {
+        UNUserNotificationCenter.current().delegate = self
+        return true
+    }
+
+    nonisolated func userNotificationCenter(
+        _ center: UNUserNotificationCenter,
+        willPresent notification: UNNotification
+    ) async -> UNNotificationPresentationOptions {
+        [.banner, .sound]
+    }
+
     func application(
         _ application: UIApplication,
         configurationForConnecting connectingSceneSession: UISceneSession,

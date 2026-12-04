@@ -33,12 +33,14 @@ struct BrowserRootView: View {
     @State private var topCapsuleToast: ToastNotice?
     @State private var topToastDismissTask: Task<Void, Never>?
 
-    enum ActiveSheet: Identifiable {
+    enum ActiveSheet: Identifiable, Hashable {
         case menu, account, profiles, vault, sniffer, devtools, reader, downloads, bookmarksHistory, userscripts
+        case pluginPopover(String)
         var id: Self { self }
     }
 
     var body: some View {
+        let _ = tabManager.appLanguage
         let currentTab = tabManager.activeTab
         let showFullDock = (currentTab?.isNewTab ?? true) || !isChromeCollapsed
         let hideDockForWebKeyboard = isWebKeyboardVisible && !showOmniboxEditor
@@ -391,6 +393,19 @@ struct BrowserRootView: View {
                 BookmarksHistorySheetView(syncEngine: syncEngine, tabManager: tabManager)
             case .userscripts:
                 UserscriptsSheetView(syncEngine: syncEngine, tabManager: tabManager)
+            case .pluginPopover(let pluginId):
+                if let plugin = syncEngine.sidebarPlugins.first(where: { $0.id == pluginId && $0.enabled }) {
+                    let activeProfile = syncEngine.profiles.first(where: { $0.id == tabManager.activeTab?.profileId }) ?? .defaultProfile
+                    SidebarPluginHostView(
+                        plugin: plugin,
+                        profile: activeProfile,
+                        tabManager: tabManager,
+                        syncEngine: syncEngine
+                    )
+                    .presentationDetents([.medium, .large])
+                } else {
+                    EmptyView()
+                }
             }
         }
         .preferredColorScheme(
@@ -590,13 +605,47 @@ private struct BottomThumbDock: View {
                     .frame(width: 32, height: 36)
             }
 
-            // Profile Color Pill
+            // Profile Color Pill (Tap: Profiles Sheet; Long-Press: Instant Switch / New Tab)
+            let isElevatedProfile = profile.id != "default"
+                || ProfileDataStoreRegistry.shared.effectiveSpoofingEnabled(for: profile)
+                || profile.proxyMode == .custom
             Button(action: onOpenProfiles) {
                 Circle()
                     .fill(profile.swiftColor)
                     .frame(width: 14, height: 14)
-                    .overlay(Circle().stroke(Color.primary.opacity(0.15), lineWidth: 1))
+                    .overlay(
+                        Circle()
+                            .stroke(
+                                isElevatedProfile ? profile.swiftColor.opacity(0.45) : Color.primary.opacity(0.15),
+                                lineWidth: isElevatedProfile ? 2 : 1
+                            )
+                            .padding(isElevatedProfile ? -3 : 0)
+                    )
                     .frame(width: 28, height: 36)
+                    .contentShape(Rectangle())
+            }
+            .contextMenu {
+                Section(L10n.t("快速切换当前标签身份", "Switch Active Tab Profile")) {
+                    ForEach(syncEngine.profiles) { prof in
+                        Button {
+                            tabManager.switchProfileForActiveTab(prof.id)
+                        } label: {
+                            if prof.id == profile.id {
+                                Label(prof.name, systemImage: "checkmark")
+                            } else {
+                                Text(prof.name)
+                            }
+                        }
+                    }
+                }
+                Button {
+                    tabManager.createTab(url: nil, profileId: profile.id, activate: true)
+                } label: {
+                    Label(L10n.t("用当前身份新建标签页", "New Tab in Current Profile"), systemImage: "plus.square")
+                }
+                Button(action: onOpenProfiles) {
+                    Label(L10n.t("管理隔离身份 / 时区 / 语言...", "Manage Profiles / Timezone / Language..."), systemImage: "slider.horizontal.3")
+                }
             }
 
             // Central Interactive Omnibox Pill (Zero nested Buttons; Swipe L/R strictly switches tabs)

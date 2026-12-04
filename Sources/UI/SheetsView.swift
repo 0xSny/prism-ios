@@ -8,13 +8,20 @@ struct MenuSheetView: View {
     @ObservedObject var handoffService: HandoffService
     let onOpenSubSheet: (BrowserRootView.ActiveSheet) -> Void
     var onSendPhotoToDesktop: (() -> Void)? = nil
+    @State private var showClearCacheConfirm = false
     @Environment(\.dismiss) private var dismiss
+
+    private var appVersionLabel: String {
+        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.2.0"
+    }
 
     var body: some View {
         NavigationStack {
             List {
                 Section {
-                    LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 10), count: 4), spacing: 10) {
+                    let isNewTab = tabManager.activeTab?.isNewTab ?? true
+                    let activeURL = tabManager.activeTab.flatMap { URL(string: $0.urlString) }
+                    LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 10), count: 4), spacing: 12) {
                         QuickMenuTile(
                             title: L10n.t("新标签", "New Tab"),
                             icon: "plus.square",
@@ -46,6 +53,51 @@ struct MenuSheetView: View {
                         ) {
                             tabManager.toggleDesktopUserAgent()
                             dismiss()
+                        }
+                        QuickMenuTile(
+                            title: L10n.t("页内查找", "Find"),
+                            icon: "magnifyingglass",
+                            color: .teal
+                        ) {
+                            dismiss()
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
+                                tabManager.findInActivePage("")
+                            }
+                        }
+                        .disabled(isNewTab)
+                        .opacity(isNewTab ? 0.42 : 1)
+                        QuickMenuTile(
+                            title: L10n.t("分享", "Share"),
+                            icon: "square.and.arrow.up",
+                            color: .cyan
+                        ) {
+                            guard let shareUrl = activeURL else { return }
+                            dismiss()
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
+                                BrowserRootView.presentSystemShareSheet(items: [shareUrl])
+                            }
+                        }
+                        .disabled(isNewTab || activeURL == nil)
+                        .opacity((isNewTab || activeURL == nil) ? 0.42 : 1)
+                        QuickMenuTile(
+                            title: L10n.t("复制网址", "Copy URL"),
+                            icon: "link",
+                            color: .mint
+                        ) {
+                            guard let rawUrl = tabManager.activeTab?.urlString, !rawUrl.isEmpty else { return }
+                            UIPasteboard.general.string = rawUrl
+                            tabManager.syncClipboardChangeCount()
+                            tabManager.showToast(L10n.t("已复制当前网址", "URL copied"))
+                            dismiss()
+                        }
+                        .disabled(isNewTab)
+                        .opacity(isNewTab ? 0.42 : 1)
+                        QuickMenuTile(
+                            title: L10n.t("清缓存", "Clear Data"),
+                            icon: "eraser",
+                            color: .pink
+                        ) {
+                            showClearCacheConfirm = true
                         }
                     }
                     .padding(.vertical, 4)
@@ -171,7 +223,20 @@ struct MenuSheetView: View {
                     Button {
                         onOpenSubSheet(.profiles)
                     } label: {
-                        Label(L10n.t("隔离身份与网络代理", "Profiles & Network Proxy"), systemImage: "person.2.badge.key")
+                        let activeProf = tabManager.activeProfile
+                        HStack {
+                            Label(L10n.t("隔离身份与网络代理", "Profiles & Network Proxy"), systemImage: "person.2.badge.key")
+                            Spacer()
+                            HStack(spacing: 5) {
+                                Circle()
+                                    .fill(activeProf.swiftColor)
+                                    .frame(width: 8, height: 8)
+                                Text(activeProf.name)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
+                        }
                     }
 
                     Button {
@@ -258,6 +323,7 @@ struct MenuSheetView: View {
                             )
                         }
                     }
+                    Toggle(L10n.t("自动去除链接追踪参数", "Strip Link Tracking Parameters"), isOn: $tabManager.stripTrackingParams)
                     Toggle(L10n.t("地址栏回车直达首位命中站点", "Enter Opens Top Hit in Address Bar"), isOn: $tabManager.omniboxEnterTopHitEnabled)
                     Toggle(L10n.t("深色模式下自动将网页变暗", "Auto-Darken Webpages in Dark Mode"), isOn: $tabManager.webDarkModeFollowTheme)
                     if !tabManager.webDarkModeWhitelistHosts.isEmpty {
@@ -289,14 +355,46 @@ struct MenuSheetView: View {
                     .onChange(of: tabManager.appTheme) { _, val in
                         UserDefaults.standard.set(val.rawValue, forKey: "prism.theme")
                     }
+                    Picker(L10n.t("界面语言", "Interface Language"), selection: $tabManager.appLanguage) {
+                        Text(L10n.t("跟随系统", "System")).tag(AppLanguageSetting.system)
+                        Text("简体中文").tag(AppLanguageSetting.zhCN)
+                        Text("English").tag(AppLanguageSetting.en)
+                    }
+                    if syncEngine.loggedIn {
+                        Picker(L10n.t("自动云同步频率", "Auto Cloud Sync"), selection: Binding(
+                            get: { syncEngine.autoSyncIntervalMinutes },
+                            set: { syncEngine.updateAutoSyncInterval($0) }
+                        )) {
+                            Text(L10n.t("仅手动", "Manual")).tag(0)
+                            Text(L10n.t("每 1 分钟", "Every 1 min")).tag(1)
+                            Text(L10n.t("每 5 分钟", "Every 5 min")).tag(5)
+                            Text(L10n.t("每 15 分钟", "Every 15 min")).tag(15)
+                            Text(L10n.t("每 30 分钟", "Every 30 min")).tag(30)
+                        }
+                    }
                 }
             }
-            .navigationTitle("Prism v1.1.4")
+            .navigationTitle("Prism v\(appVersionLabel)")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
                     Button(L10n.t("完成", "Done")) { dismiss() }
                 }
+            }
+            .alert(L10n.t("清除当前身份浏览数据？", "Clear Active Profile Data?"), isPresented: $showClearCacheConfirm) {
+                Button(L10n.t("取消", "Cancel"), role: .cancel) {}
+                Button(L10n.t("清除", "Clear"), role: .destructive) {
+                    let prof = tabManager.activeProfile
+                    Task {
+                        await tabManager.clearWebsiteData(for: prof)
+                    }
+                    dismiss()
+                }
+            } message: {
+                Text(L10n.t(
+                    "将清空当前身份（\(tabManager.activeProfile.name)）的 Cookie、缓存与本地存储。",
+                    "Clears cookies, cache, and local storage for \"\(tabManager.activeProfile.name)\"."
+                ))
             }
         }
     }
@@ -550,94 +648,257 @@ struct AccountSheetView: View {
 
 // MARK: - Profiles & Proxy Sheet
 
+private enum ProfileEditorSheetTarget: Identifiable {
+    case create
+    case edit(BrowserProfile)
+
+    var id: String {
+        switch self {
+        case .create: return "create"
+        case .edit(let p): return p.id
+        }
+    }
+}
+
 struct ProfilesSheetView: View {
     @ObservedObject var syncEngine: SyncEngine
     @ObservedObject var tabManager: TabManager
-    @State private var newName = ""
-    @State private var newProxy = ""
-    @State private var proxyMode: ProxyMode = .system
-    @State private var showCreate = false
+    @State private var editorTarget: ProfileEditorSheetTarget?
+    @State private var pendingDeleteProfile: BrowserProfile?
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
         NavigationStack {
             List {
-                ForEach(syncEngine.profiles) { prof in
-                    Button {
-                        tabManager.switchProfileForActiveTab(prof.id)
-                        dismiss()
-                    } label: {
-                        HStack {
-                            Circle().fill(prof.swiftColor).frame(width: 12, height: 12)
-                            VStack(alignment: .leading) {
-                                Text(prof.name).fontWeight(.semibold).foregroundStyle(.primary)
-                                Text(prof.proxyMode == .custom && !prof.proxyRules.isEmpty ? "Proxy: \(prof.proxyRules)" : L10n.t("独立 Cookie / 存储容器", "Isolated Data Container"))
-                                    .font(.caption).foregroundStyle(.secondary)
+                Section {
+                    ForEach(syncEngine.profiles) { prof in
+                        profileRow(prof)
+                            .swipeActions(edge: .leading, allowsFullSwipe: true) {
+                                Button {
+                                    tabManager.createTab(url: nil, profileId: prof.id, activate: true)
+                                    dismiss()
+                                } label: {
+                                    Label(L10n.t("新标签页", "New Tab"), systemImage: "plus.square")
+                                }
+                                .tint(.blue)
                             }
-                            Spacer()
-                            if prof.id == tabManager.activeProfile.id {
-                                Image(systemName: "checkmark").foregroundStyle(.blue)
+                            .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                                if prof.id != "default" {
+                                    Button(role: .destructive) {
+                                        pendingDeleteProfile = prof
+                                    } label: {
+                                        Label(L10n.t("删除", "Delete"), systemImage: "trash")
+                                    }
+                                }
+                                Button {
+                                    editorTarget = .edit(prof)
+                                } label: {
+                                    Label(L10n.t("编辑", "Edit"), systemImage: "slider.horizontal.3")
+                                }
+                                .tint(.indigo)
                             }
-                        }
+                            .contextMenu {
+                                Button {
+                                    tabManager.switchProfileForActiveTab(prof.id)
+                                    dismiss()
+                                } label: {
+                                    Label(L10n.t("当前标签切换至此身份", "Switch Active Tab to Profile"), systemImage: "arrow.left.arrow.right")
+                                }
+                                Button {
+                                    tabManager.createTab(url: nil, profileId: prof.id, activate: true)
+                                    dismiss()
+                                } label: {
+                                    Label(L10n.t("用此身份新建标签页", "New Tab with Profile"), systemImage: "plus.square")
+                                }
+                                Button {
+                                    editorTarget = .edit(prof)
+                                } label: {
+                                    Label(L10n.t("编辑时区 / 语言 / 代理", "Edit Timezone / Language / Proxy"), systemImage: "slider.horizontal.3")
+                                }
+                                Button(role: .destructive) {
+                                    Task {
+                                        await tabManager.clearWebsiteData(for: prof)
+                                    }
+                                } label: {
+                                    Label(L10n.t("清除 Cookie 与缓存", "Clear Cookies & Cache"), systemImage: "eraser")
+                                }
+                                if prof.id != "default" {
+                                    Button(role: .destructive) {
+                                        pendingDeleteProfile = prof
+                                    } label: {
+                                        Label(L10n.t("删除身份", "Delete Profile"), systemImage: "trash")
+                                    }
+                                }
+                            }
                     }
+                } header: {
+                    Text(L10n.t("共 \(syncEngine.profiles.count) 个隔离身份", "\(syncEngine.profiles.count) Isolated Profiles"))
+                } footer: {
+                    Text(L10n.t(
+                        "点击身份可立即切换当前标签页；点击右侧按钮或左滑可配置该身份的代理、时区、网页语言与指纹伪装。",
+                        "Tap a profile to switch the active tab, or tap the edit icon to configure proxy, timezone, language, and fingerprint spoofing."
+                    ))
                 }
             }
             .navigationTitle(L10n.t("隔离身份 (Profile)", "Isolated Profiles"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
-                    Button(L10n.t("新建", "New")) { showCreate = true }
+                    Button(L10n.t("新建", "New")) {
+                        editorTarget = .create
+                    }
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button(L10n.t("关闭", "Done")) { dismiss() }
+                    Button(L10n.t("完成", "Done")) { dismiss() }
                 }
             }
-            .sheet(isPresented: $showCreate) {
-                NavigationStack {
-                    Form {
-                        TextField(L10n.t("身份名称", "Profile Name"), text: $newName)
-                            .keyboardType(.default)
-                            .textInputAutocapitalization(.never)
-                            .autocorrectionDisabled(true)
-                        Picker(L10n.t("网络代理", "Proxy Mode"), selection: $proxyMode) {
-                            Text(L10n.t("系统代理", "System")).tag(ProxyMode.system)
-                            Text(L10n.t("直连", "Direct")).tag(ProxyMode.direct)
-                            Text(L10n.t("自定义 HTTP/SOCKS5", "Custom HTTP/SOCKS5")).tag(ProxyMode.custom)
+            .sheet(item: $editorTarget) { target in
+                switch target {
+                case .create:
+                    ProfileEditorView(syncEngine: syncEngine, tabManager: tabManager, existingProfile: nil)
+                case .edit(let prof):
+                    ProfileEditorView(syncEngine: syncEngine, tabManager: tabManager, existingProfile: prof)
+                }
+            }
+            .alert(
+                L10n.t("删除隔离身份？", "Delete Profile?"),
+                isPresented: Binding(
+                    get: { pendingDeleteProfile != nil },
+                    set: { if !$0 { pendingDeleteProfile = nil } }
+                )
+            ) {
+                Button(L10n.t("取消", "Cancel"), role: .cancel) {
+                    pendingDeleteProfile = nil
+                }
+                Button(L10n.t("删除", "Delete"), role: .destructive) {
+                    if let prof = pendingDeleteProfile, prof.id != "default" {
+                        syncEngine.deleteProfile(id: prof.id)
+                        Task {
+                            await ProfileDataStoreRegistry.shared.removeDataStore(for: prof.id)
                         }
-                        if proxyMode == .custom {
-                            TextField("socks5://127.0.0.1:7891", text: $newProxy)
-                                .keyboardType(.default)
-                                .textInputAutocapitalization(.never)
-                                .autocorrectionDisabled(true)
-                        }
+                        tabManager.showToast(L10n.t("已删除身份 \"\(prof.name)\"", "Deleted profile \"\(prof.name)\""))
                     }
-                    .navigationTitle(L10n.t("创建隔离身份", "New Profile"))
-                    .toolbar {
-                        ToolbarItem(placement: .cancellationAction) {
-                            Button(L10n.t("取消", "Cancel")) { showCreate = false }
+                    pendingDeleteProfile = nil
+                }
+            } message: {
+                Text(L10n.t(
+                    "将删除 \"\(pendingDeleteProfile?.name ?? "")\"，其标签页会自动切回默认身份。",
+                    "Deletes \"\(pendingDeleteProfile?.name ?? "")\" and switches its tabs back to Default."
+                ))
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func profileRow(_ prof: BrowserProfile) -> some View {
+        let isActive = prof.id == tabManager.activeProfile.id
+        let spoofingOn = ProfileDataStoreRegistry.shared.effectiveSpoofingEnabled(for: prof)
+        let effTz = ProfileDataStoreRegistry.shared.effectiveTimezone(for: prof)
+        let effLang = ProfileDataStoreRegistry.shared.effectiveLanguage(for: prof)
+
+        HStack(spacing: 12) {
+            Button {
+                tabManager.switchProfileForActiveTab(prof.id)
+                dismiss()
+            } label: {
+                HStack(spacing: 10) {
+                    Circle()
+                        .fill(prof.swiftColor)
+                        .frame(width: 14, height: 14)
+                        .overlay(
+                            Circle()
+                                .stroke(Color.primary.opacity(isActive ? 0.45 : 0.12), lineWidth: isActive ? 2 : 1)
+                                .padding(-2)
+                        )
+
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack(spacing: 6) {
+                            Text(prof.name)
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(.primary)
+                                .lineLimit(1)
+                            if isActive {
+                                Text(L10n.t("当前", "Active"))
+                                    .font(.caption2.weight(.bold))
+                                    .foregroundStyle(.blue)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 1.5)
+                                    .background(Color.blue.opacity(0.12), in: Capsule())
+                            }
                         }
-                        ToolbarItem(placement: .confirmationAction) {
-                            Button(L10n.t("保存", "Save")) {
-                                let pid = UUID().uuidString.lowercased()
-                                let prof = BrowserProfile(
-                                    id: pid,
-                                    name: newName.isEmpty ? "Profile" : newName,
-                                    color: ["#6366f1", "#10b981", "#f59e0b", "#ec4899"].randomElement() ?? "#6366f1",
-                                    partition: "persist:prism-\(pid)",
-                                    proxyMode: proxyMode,
-                                    proxyRules: newProxy,
-                                    fingerprint: FingerprintConfig(canvasNoise: true, blockTrackers: true),
-                                    createdAt: Date().timeIntervalSince1970 * 1000
+
+                        HStack(spacing: 6) {
+                            profileBadge(
+                                text: proxyBadgeText(prof),
+                                tint: prof.proxyMode == .custom ? .cyan : .secondary
+                            )
+                            if spoofingOn {
+                                profileBadge(
+                                    text: effTz ?? L10n.t("自动时区", "Auto TZ"),
+                                    tint: .indigo
                                 )
-                                syncEngine.profiles.append(prof)
-                                syncEngine.notifyScopeDirty("profiles")
-                                showCreate = false
+                                if let effLang {
+                                    profileBadge(text: effLang, tint: .purple)
+                                }
+                            } else {
+                                profileBadge(
+                                    text: L10n.t("纯净模式", "Pure"),
+                                    tint: .green
+                                )
                             }
                         }
                     }
+                    Spacer(minLength: 4)
                 }
-                .presentationDetents([.medium])
+                .contentShape(Rectangle())
             }
+            .buttonStyle(.plain)
+
+            Button {
+                editorTarget = .edit(prof)
+            } label: {
+                Image(systemName: "slider.horizontal.3")
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 34, height: 34)
+                    .background(Color(.tertiarySystemFill), in: Circle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(L10n.t("编辑身份设置", "Edit Profile Settings"))
+        }
+        .padding(.vertical, 2)
+    }
+
+    @ViewBuilder
+    private func profileBadge(text: String, tint: Color) -> some View {
+        Text(text)
+            .font(.system(size: 10.5, weight: .medium))
+            .foregroundStyle(tint)
+            .lineLimit(1)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2)
+            .background(tint.opacity(0.12), in: Capsule())
+    }
+
+    private func proxyBadgeText(_ prof: BrowserProfile) -> String {
+        switch prof.proxyMode ?? .system {
+        case .system:
+            return L10n.t("系统代理", "System Proxy")
+        case .direct:
+            return L10n.t("直连", "Direct")
+        case .custom:
+            let trimmed = prof.proxyRules.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty {
+                return L10n.t("自定义代理", "Custom Proxy")
+            }
+            if let comps = URLComponents(string: trimmed.contains("://") ? trimmed : "http://\(trimmed)"),
+               let host = comps.host, !host.isEmpty {
+                if let port = comps.port {
+                    return "\(host):\(port)"
+                }
+                return host
+            }
+            return trimmed
         }
     }
 }

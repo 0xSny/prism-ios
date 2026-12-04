@@ -105,6 +105,7 @@ final class BrowserTab: ObservableObject, Identifiable {
             wv.uiDelegate = nil
             wv.configuration.userContentController.removeAllScriptMessageHandlers()
             wv.configuration.userContentController.removeAllScriptMessageHandlers(from: .defaultClient)
+            wv.configuration.userContentController.removeAllScriptMessageHandlers(from: .page)
             wv.removeFromSuperview()
         }
         webView = nil
@@ -208,6 +209,22 @@ final class TabManager: NSObject, ObservableObject, WKNavigationDelegate, WKUIDe
             objectWillChange.send()
         }
     }
+    @Published var appLanguage: AppLanguageSetting = L10n.currentSetting {
+        didSet {
+            L10n.currentSetting = appLanguage
+            if !isApplyingRemoteSettings {
+                syncEngine?.notifyScopeDirty("settings")
+            }
+        }
+    }
+    @Published var stripTrackingParams: Bool = true {
+        didSet {
+            UserDefaults.standard.set(stripTrackingParams, forKey: "prism.stripTrackingParams")
+            if !isApplyingRemoteSettings {
+                syncEngine?.notifyScopeDirty("settings")
+            }
+        }
+    }
     @Published var omniboxEnterTopHitEnabled: Bool = false {
         didSet {
             UserDefaults.standard.set(omniboxEnterTopHitEnabled, forKey: "prism.omniboxEnterTopHitEnabled")
@@ -273,6 +290,11 @@ final class TabManager: NSObject, ObservableObject, WKNavigationDelegate, WKUIDe
         }
         if UserDefaults.standard.object(forKey: "prism.omniboxEnterTopHitEnabled") != nil {
             self.omniboxEnterTopHitEnabled = UserDefaults.standard.bool(forKey: "prism.omniboxEnterTopHitEnabled")
+        }
+        if UserDefaults.standard.object(forKey: "prism.stripTrackingParams") != nil {
+            self.stripTrackingParams = UserDefaults.standard.bool(forKey: "prism.stripTrackingParams")
+        } else {
+            UserDefaults.standard.set(true, forKey: "prism.stripTrackingParams")
         }
         if UserDefaults.standard.object(forKey: "prism.webDarkModeFollowTheme") != nil {
             self.webDarkModeFollowTheme = UserDefaults.standard.bool(forKey: "prism.webDarkModeFollowTheme")
@@ -606,10 +628,32 @@ final class TabManager: NSObject, ObservableObject, WKNavigationDelegate, WKUIDe
     }
 
     func activateTab(id: UUID) {
-        guard tabs.contains(where: { $0.id == id }) else { return }
+        guard let tab = tabs.first(where: { $0.id == id }) else { return }
         if activeTabId != id {
             captureActiveSnapshot()
             activeTabId = id
+            NotificationCenter.default.post(
+                name: Notification.Name("PrismPluginTabActivated"),
+                object: nil,
+                userInfo: [
+                    "id": tab.id.uuidString,
+                    "title": tab.title,
+                    "url": tab.urlString,
+                    "profileId": tab.profileId,
+                ]
+            )
+        }
+    }
+
+    func reapplyPluginNetRulesToAllTabs() {
+        let plugins = syncEngine?.sidebarPlugins ?? []
+        for tab in tabs {
+            guard let webView = tab.webView else { continue }
+            PluginNetRulesEngine.shared.apply(
+                to: webView.configuration.userContentController,
+                plugins: plugins,
+                profileId: tab.profileId
+            )
         }
     }
 
@@ -658,6 +702,14 @@ final class TabManager: NSObject, ObservableObject, WKNavigationDelegate, WKUIDe
     }
 
     func applyRemotePortableSettings(_ remote: PortableSettings) {
+        if let lang = remote.language {
+            let mapped: AppLanguageSetting = (lang == .en) ? .en : .zhCN
+            if appLanguage != mapped {
+                isApplyingRemoteSettings = true
+                appLanguage = mapped
+                isApplyingRemoteSettings = false
+            }
+        }
         if let theme = remote.theme, appTheme != theme {
             isApplyingRemoteSettings = true
             appTheme = theme
@@ -666,6 +718,11 @@ final class TabManager: NSObject, ObservableObject, WKNavigationDelegate, WKUIDe
         if let engine = remote.searchEngine, searchEngine != engine {
             isApplyingRemoteSettings = true
             searchEngine = engine
+            isApplyingRemoteSettings = false
+        }
+        if let strip = remote.stripTrackingParams, stripTrackingParams != strip {
+            isApplyingRemoteSettings = true
+            stripTrackingParams = strip
             isApplyingRemoteSettings = false
         }
         if let blockJumps = remote.blockRogueAppJumps, blockRogueAppJumps != blockJumps {
@@ -678,6 +735,67 @@ final class TabManager: NSObject, ObservableObject, WKNavigationDelegate, WKUIDe
             omniboxEnterTopHitEnabled = enterTopHit
             isApplyingRemoteSettings = false
         }
+    }
+
+    func handleProfilesChanged() {
+        let profiles = syncEngine?.profiles ?? [.defaultProfile]
+        let validIds = Set(profiles.map(\.id))
+        for tab in tabs {
+            if !validIds.contains(tab.profileId) {
+                let targetUrl = URL(string: tab.urlString)
+                tab.teardown()
+                tab.profileId = "default"
+                if !tab.isNewTab, let targetUrl {
+                    load(url: targetUrl, in: tab)
+                }
+                continue
+            }
+            guard let webView = tab.webView else { continue }
+            let profile = profiles.first(where: { $0.id == tab.profileId }) ?? .defaultProfile
+            ProfileDataStoreRegistry.shared.applyProxy(for: profile, to: webView.configuration.websiteDataStore)
+            let pageURL = webView.url ?? URL(string: tab.urlString)
+            if tab.isDesktopMode {
+                webView.customUserAgent = NativeSafariUserAgentHelper.desktopSafariUserAgent()
+            } else if ProfileDataStoreRegistry.shared.effectiveSpoofingEnabled(for: profile),
+                      !ProfileFingerprintBypass.isBypassURL(pageURL),
+                      let customUA = profile.fingerprint.userAgent?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      !customUA.isEmpty {
+                webView.customUserAgent = customUA
+            } else {
+                webView.customUserAgent = nil
+            }
+            AdBlockManager.shared.apply(
+                to: webView.configuration.userContentController,
+                enabled: adblockEnabled && profile.fingerprint.blockTrackers
+            )
+            configureUserScripts(
+                on: webView.configuration.userContentController,
+                profile: profile,
+                initialURL: pageURL
+            )
+        }
+    }
+
+    func applyProfileChanges(profileId: String, reloadLiveTabs: Bool = true) {
+        handleProfilesChanged()
+        guard reloadLiveTabs else { return }
+        let profiles = syncEngine?.profiles ?? [.defaultProfile]
+        let profile = profiles.first(where: { $0.id == profileId }) ?? .defaultProfile
+        for tab in tabs where tab.profileId == profileId && !tab.isNewTab {
+            guard let webView = tab.webView else { continue }
+            if let currentURL = webView.url ?? URL(string: tab.urlString),
+               let scheme = currentURL.scheme?.lowercased(),
+               scheme == "http" || scheme == "https" {
+                webView.load(makeNavigationRequest(for: currentURL, profile: profile))
+            } else {
+                webView.reload()
+            }
+        }
+    }
+
+    func clearWebsiteData(for profile: BrowserProfile) async {
+        await ProfileDataStoreRegistry.shared.clearData(for: profile)
+        showToast(L10n.t("已清空 \"\(profile.name)\" 的 Cookie 与缓存", "Cleared cookies & cache for \"\(profile.name)\""))
     }
 
     func syncAppJumpShieldToAllTabs() {
@@ -740,18 +858,62 @@ final class TabManager: NSObject, ObservableObject, WKNavigationDelegate, WKUIDe
         }
     }
 
+    private static let trackingQueryKeys: Set<String> = [
+        "fbclid", "gclid", "yclid", "mc_cid", "mc_eid", "igshid",
+        "spm", "vd_source", "share_source", "share_medium", "share_plat",
+        "si", "_hsenc", "_hsmi",
+    ]
+
+    func cleanTrackingParamsIfEnabled(_ url: URL) -> URL {
+        guard stripTrackingParams,
+              let scheme = url.scheme?.lowercased(),
+              scheme == "http" || scheme == "https",
+              var comps = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              let items = comps.queryItems, !items.isEmpty else {
+            return url
+        }
+        let filtered = items.filter { item in
+            let lower = item.name.lowercased()
+            if lower.hasPrefix("utm_") { return false }
+            return !Self.trackingQueryKeys.contains(lower)
+        }
+        if filtered.count == items.count {
+            return url
+        }
+        comps.queryItems = filtered.isEmpty ? nil : filtered
+        return comps.url ?? url
+    }
+
+    func makeNavigationRequest(for url: URL, profile: BrowserProfile) -> URLRequest {
+        let cleaned = cleanTrackingParamsIfEnabled(url)
+        var req = URLRequest(url: cleaned)
+        if ProfileDataStoreRegistry.shared.effectiveSpoofingEnabled(for: profile),
+           !ProfileFingerprintBypass.isBypassURL(cleaned),
+           let lang = ProfileDataStoreRegistry.shared.effectiveLanguage(for: profile) {
+            let header = ProfilePresets.formatAcceptLanguage(lang)
+            if !header.isEmpty {
+                req.setValue(header, forHTTPHeaderField: "Accept-Language")
+            }
+        }
+        return req
+    }
+
     func load(url: URL, in tab: BrowserTab, seekSeconds: Double? = nil) {
+        let profiles = syncEngine?.profiles ?? [.defaultProfile]
+        let profile = profiles.first(where: { $0.id == tab.profileId }) ?? .defaultProfile
+        let req = makeNavigationRequest(for: url, profile: profile)
+        let effectiveURL = req.url ?? url
         let webView = ensureWebView(for: tab)
         tab.isNewTab = false
-        tab.urlString = url.absoluteString
+        tab.urlString = effectiveURL.absoluteString
         tab.isTranslated = false
         tab.topBackdropColor = nil
         tab.matchedPasswords = []
         tab.showAutofillBar = false
         tab.blockedAppJumpURL = nil
         tab.pendingSeekSeconds = (seekSeconds ?? 0) > 0 ? seekSeconds : nil
-        applyWebDarkAppearance(to: webView, url: url)
-        webView.load(URLRequest(url: url))
+        applyWebDarkAppearance(to: webView, url: effectiveURL)
+        webView.load(req)
     }
 
     func ensureWebView(for tab: BrowserTab) -> WKWebView {
@@ -765,6 +927,8 @@ final class TabManager: NSObject, ObservableObject, WKNavigationDelegate, WKUIDe
         config.allowsPictureInPictureMediaPlayback = true
         config.mediaTypesRequiringUserActionForPlayback = []
         config.preferences.isElementFullscreenEnabled = true
+        config.applicationNameForUserAgent = NativeSafariUserAgentHelper.mobileSafariApplicationName()
+        config.setURLSchemeHandler(PluginVirtualProtocolHandler.shared, forURLScheme: "prism-ext")
 
         let ucc = config.userContentController
         let bridgeHandler = WeakScriptMessageHandler(self)
@@ -774,6 +938,7 @@ final class TabManager: NSObject, ObservableObject, WKNavigationDelegate, WKUIDe
         ucc.add(bridgeHandler, contentWorld: .page, name: "prismGmBridge")
         configureUserScripts(on: ucc, profile: profile, initialURL: URL(string: tab.urlString))
         AdBlockManager.shared.apply(to: ucc, enabled: adblockEnabled && profile.fingerprint.blockTrackers)
+        PluginNetRulesEngine.shared.apply(to: ucc, plugins: syncEngine?.sidebarPlugins ?? [], profileId: profile.id)
 
         let webView = WKWebView(frame: .zero, configuration: config)
         webView.isOpaque = false
@@ -783,8 +948,11 @@ final class TabManager: NSObject, ObservableObject, WKNavigationDelegate, WKUIDe
         webView.allowsLinkPreview = true
         webView.isFindInteractionEnabled = true
         if tab.isDesktopMode {
-            webView.customUserAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15"
-        } else if let customUA = profile.fingerprint.userAgent, !customUA.isEmpty {
+            webView.customUserAgent = NativeSafariUserAgentHelper.desktopSafariUserAgent()
+        } else if ProfileDataStoreRegistry.shared.effectiveSpoofingEnabled(for: profile),
+                  !ProfileFingerprintBypass.isBypassURL(URL(string: tab.urlString)),
+                  let customUA = profile.fingerprint.userAgent?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !customUA.isEmpty {
             webView.customUserAgent = customUA
         }
         tab.webView = webView
@@ -880,6 +1048,21 @@ final class TabManager: NSObject, ObservableObject, WKNavigationDelegate, WKUIDe
         )
         for us in userscripts {
             ucc.addUserScript(us)
+        }
+        var registeredWorlds = Set<String>()
+        for plugin in (syncEngine?.sidebarPlugins ?? []) where plugin.enabled {
+            if plugin.disabledProfileIds?.contains(profile.id) == true { continue }
+            guard registeredWorlds.insert(plugin.id).inserted else { continue }
+            let world = PluginPageRuntimeSource.contentScriptWorld(for: plugin.id)
+            ucc.removeScriptMessageHandler(forName: "prismPluginPageBridge", contentWorld: world)
+            ucc.addScriptMessageHandler(WeakPluginBridgeReplyHandler(self), contentWorld: world, name: "prismPluginPageBridge")
+        }
+        let pluginScripts = PluginContentScriptEngine.shared.buildWKUserScripts(
+            plugins: syncEngine?.sidebarPlugins ?? [],
+            profileId: profile.id
+        )
+        for ps in pluginScripts {
+            ucc.addUserScript(ps)
         }
     }
 
@@ -1073,11 +1256,18 @@ final class TabManager: NSObject, ObservableObject, WKNavigationDelegate, WKUIDe
         objectWillChange.send()
         guard let webView = tab.webView else { return }
         if tab.isDesktopMode {
-            webView.customUserAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15"
+            webView.customUserAgent = NativeSafariUserAgentHelper.desktopSafariUserAgent()
         } else {
             let profile = (syncEngine?.profiles ?? [.defaultProfile]).first(where: { $0.id == tab.profileId }) ?? .defaultProfile
-            let ua = profile.fingerprint.userAgent
-            webView.customUserAgent = (ua?.isEmpty == false) ? ua : nil
+            let pageURL = webView.url ?? URL(string: tab.urlString)
+            if ProfileDataStoreRegistry.shared.effectiveSpoofingEnabled(for: profile),
+               !ProfileFingerprintBypass.isBypassURL(pageURL),
+               let ua = profile.fingerprint.userAgent?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !ua.isEmpty {
+                webView.customUserAgent = ua
+            } else {
+                webView.customUserAgent = nil
+            }
         }
         webView.reload()
     }
@@ -1412,6 +1602,24 @@ final class TabManager: NSObject, ObservableObject, WKNavigationDelegate, WKUIDe
            let rawTarget = comps?.queryItems?.first(where: { $0.name == "url" })?.value,
            let targetUrl = URL(string: rawTarget) {
             createTab(url: targetUrl, activate: true)
+            return
+        }
+        if url.host == "plugin" {
+            let targetPlugin = url.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            if targetPlugin == "share" {
+                let items = PluginShareQueueStore.drain()
+                NotificationCenter.default.post(
+                    name: Notification.Name("PrismPluginShareReceived"),
+                    object: nil,
+                    userInfo: ["items": items]
+                )
+            } else if !targetPlugin.isEmpty {
+                NotificationCenter.default.post(
+                    name: Notification.Name("PrismPluginOpenSurface"),
+                    object: nil,
+                    userInfo: ["pluginId": targetPlugin]
+                )
+            }
         }
     }
 
@@ -1459,6 +1667,19 @@ final class TabManager: NSObject, ObservableObject, WKNavigationDelegate, WKUIDe
         }
         if isMain {
             applyWebDarkAppearance(to: webView, url: url)
+            if let tab, !tab.isDesktopMode {
+                let profiles = syncEngine?.profiles ?? [.defaultProfile]
+                let profile = profiles.first(where: { $0.id == tab.profileId }) ?? .defaultProfile
+                if ProfileFingerprintBypass.isBypassURL(url) {
+                    webView.customUserAgent = nil
+                } else if ProfileDataStoreRegistry.shared.effectiveSpoofingEnabled(for: profile),
+                          let ua = profile.fingerprint.userAgent?.trimmingCharacters(in: .whitespacesAndNewlines),
+                          !ua.isEmpty {
+                    webView.customUserAgent = ua
+                } else {
+                    webView.customUserAgent = nil
+                }
+            }
         }
         decisionHandler(policy, preferences)
     }
@@ -2657,5 +2878,86 @@ private enum WebDarkModeScripts {
           }
         })();
         """
+    }
+}
+
+final class WeakPluginBridgeReplyHandler: NSObject, WKScriptMessageHandlerWithReply {
+    weak var target: WKScriptMessageHandlerWithReply?
+
+    init(_ target: WKScriptMessageHandlerWithReply) {
+        self.target = target
+    }
+
+    func userContentController(
+        _ userContentController: WKUserContentController,
+        didReceive message: WKScriptMessage,
+        replyHandler: @escaping @MainActor (Any?, String?) -> Void
+    ) {
+        if let target {
+            target.userContentController(userContentController, didReceive: message, replyHandler: replyHandler)
+        } else {
+            replyHandler(["ok": false, "offline": true], nil)
+        }
+    }
+}
+
+extension TabManager: WKScriptMessageHandlerWithReply {
+    func userContentController(
+        _ userContentController: WKUserContentController,
+        didReceive message: WKScriptMessage,
+        replyHandler: @escaping @MainActor (Any?, String?) -> Void
+    ) {
+        guard message.name == "prismPluginPageBridge",
+              let body = message.body as? [String: Any] else {
+            replyHandler(nil, nil)
+            return
+        }
+        if body["__execInMain"] as? Bool == true {
+            guard let webView = message.webView,
+                  let fnSrc = body["fnSrc"] as? String,
+                  !fnSrc.isEmpty else {
+                replyHandler(["ok": false, "error": "execInMain missing function or webView"], nil)
+                return
+            }
+            let argsJson = body["argsJson"] as? String ?? "[]"
+            let script = "const __fn = (\(fnSrc)); const __args = JSON.parse(argsJson); const __res = await __fn(...__args); return __res === undefined ? null : __res;"
+            webView.callAsyncJavaScript(script, arguments: ["argsJson": argsJson], in: nil, in: .page) { result in
+                switch result {
+                case .success(let val):
+                    replyHandler(["ok": true, "data": val ?? NSNull()], nil)
+                case .failure(let err):
+                    replyHandler(["ok": false, "error": err.localizedDescription], nil)
+                }
+            }
+            return
+        }
+        if body["__reply"] as? Bool == true {
+            let reqId = body["requestId"] as? String ?? ""
+            let ok = body["ok"] as? Bool ?? true
+            let data = body["data"]
+            let err = body["error"] as? String
+            PluginBridgeRouter.shared.resolveFromTab(requestId: reqId, ok: ok, data: data, error: err)
+            replyHandler(true, nil)
+            return
+        }
+        let pluginId = body["pluginId"] as? String ?? ""
+        let channel = body["channel"] as? String ?? ""
+        let payload = body["payload"]
+        let tab = tabs.first(where: { $0.webView === message.webView }) ?? activeTab
+        let tabId = tab?.id.uuidString ?? ""
+        let profileId = tab?.profileId ?? activeProfile.id
+        let url = message.webView?.url?.absoluteString ?? tab?.urlString ?? ""
+
+        PluginBridgeRouter.shared.emitFromTab(
+            tabId: tabId,
+            profileId: profileId,
+            url: url,
+            pluginId: pluginId,
+            channel: channel,
+            payload: payload,
+            syncEngine: syncEngine
+        ) { response in
+            replyHandler(response, nil)
+        }
     }
 }

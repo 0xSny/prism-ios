@@ -159,7 +159,7 @@ enum UserscriptMetaParser {
         return false
     }
 
-    private static func matchPattern(_ rawPattern: String, urlString: String, parsed: URL) -> Bool {
+    static func matchPattern(_ rawPattern: String, urlString: String, parsed: URL) -> Bool {
         let trimmed = rawPattern.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return false }
         if trimmed == "*" || trimmed == "<all_urls>" || trimmed == "*://*/*" {

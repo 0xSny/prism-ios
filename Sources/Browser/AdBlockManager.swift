@@ -58,7 +58,9 @@ final class AdBlockManager: ObservableObject {
     }
 
     func apply(to userContentController: WKUserContentController, enabled: Bool) {
-        userContentController.removeAllContentRuleLists()
+        for ruleList in compiledRuleLists {
+            userContentController.remove(ruleList)
+        }
         if enabled {
             for ruleList in compiledRuleLists {
                 userContentController.add(ruleList)

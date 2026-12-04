@@ -6,6 +6,12 @@ enum AppLang: String, Codable, CaseIterable, Sendable {
     case en = "en"
 }
 
+enum AppLanguageSetting: String, Codable, CaseIterable, Sendable {
+    case system = "system"
+    case zhCN = "zh-CN"
+    case en = "en"
+}
+
 enum AppTheme: String, Codable, CaseIterable, Sendable {
     case system
     case light
@@ -48,13 +54,141 @@ enum ProxyMode: String, Codable, CaseIterable, Sendable {
     case custom
 }
 
+struct ProxyGeoAlignment: Codable, Equatable, Sendable {
+    var profileId: String
+    var proxySig: String
+    var status: String // "idle" | "probing" | "aligned" | "failed"
+    var ip: String?
+    var countryCode: String?
+    var city: String?
+    var timezone: String?
+    var language: String?
+    var latitude: Double?
+    var longitude: Double?
+    var updatedAt: Double?
+    var error: String?
+
+    init(
+        profileId: String = "",
+        proxySig: String = "",
+        status: String = "idle",
+        ip: String? = nil,
+        countryCode: String? = nil,
+        city: String? = nil,
+        timezone: String? = nil,
+        language: String? = nil,
+        latitude: Double? = nil,
+        longitude: Double? = nil,
+        updatedAt: Double? = nil,
+        error: String? = nil
+    ) {
+        self.profileId = profileId
+        self.proxySig = proxySig
+        self.status = status
+        self.ip = ip
+        self.countryCode = countryCode
+        self.city = city
+        self.timezone = timezone
+        self.language = language
+        self.latitude = latitude
+        self.longitude = longitude
+        self.updatedAt = updatedAt
+        self.error = error
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.profileId = try c.decodeIfPresent(String.self, forKey: .profileId) ?? ""
+        self.proxySig = try c.decodeIfPresent(String.self, forKey: .proxySig) ?? ""
+        self.status = try c.decodeIfPresent(String.self, forKey: .status) ?? "idle"
+        self.ip = try c.decodeIfPresent(String.self, forKey: .ip)
+        self.countryCode = try c.decodeIfPresent(String.self, forKey: .countryCode)
+        self.city = try c.decodeIfPresent(String.self, forKey: .city)
+        self.timezone = try c.decodeIfPresent(String.self, forKey: .timezone)
+        self.language = try c.decodeIfPresent(String.self, forKey: .language)
+        self.latitude = try c.decodeIfPresent(Double.self, forKey: .latitude)
+        self.longitude = try c.decodeIfPresent(Double.self, forKey: .longitude)
+        self.updatedAt = try c.decodeIfPresent(Double.self, forKey: .updatedAt)
+        self.error = try c.decodeIfPresent(String.self, forKey: .error)
+    }
+}
+
 struct FingerprintConfig: Codable, Equatable, Sendable {
+    var spoofingEnabled: Bool?
     var userAgent: String?
     var platform: String?
     var language: String?
     var timezone: String?
+    var hardwareConcurrency: Int?
+    var deviceMemory: Double?
     var canvasNoise: Bool = false
+    var webglVendor: String?
+    var webglRenderer: String?
     var blockTrackers: Bool = true
+    var fingerprintSeed: UInt32?
+    var osPreset: String?
+    var autoAlignProxyGeo: Bool?
+    var resolvedGeo: ProxyGeoAlignment?
+
+    init(
+        spoofingEnabled: Bool? = nil,
+        userAgent: String? = nil,
+        platform: String? = nil,
+        language: String? = nil,
+        timezone: String? = nil,
+        hardwareConcurrency: Int? = nil,
+        deviceMemory: Double? = nil,
+        canvasNoise: Bool = false,
+        webglVendor: String? = nil,
+        webglRenderer: String? = nil,
+        blockTrackers: Bool = true,
+        fingerprintSeed: UInt32? = nil,
+        osPreset: String? = nil,
+        autoAlignProxyGeo: Bool? = nil,
+        resolvedGeo: ProxyGeoAlignment? = nil
+    ) {
+        self.spoofingEnabled = spoofingEnabled
+        self.userAgent = userAgent
+        self.platform = platform
+        self.language = language
+        self.timezone = timezone
+        self.hardwareConcurrency = hardwareConcurrency
+        self.deviceMemory = deviceMemory
+        self.canvasNoise = canvasNoise
+        self.webglVendor = webglVendor
+        self.webglRenderer = webglRenderer
+        self.blockTrackers = blockTrackers
+        self.fingerprintSeed = fingerprintSeed
+        self.osPreset = osPreset
+        self.autoAlignProxyGeo = autoAlignProxyGeo
+        self.resolvedGeo = resolvedGeo
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.spoofingEnabled = try c.decodeIfPresent(Bool.self, forKey: .spoofingEnabled)
+        self.userAgent = try c.decodeIfPresent(String.self, forKey: .userAgent)
+        self.platform = try c.decodeIfPresent(String.self, forKey: .platform)
+        self.language = try c.decodeIfPresent(String.self, forKey: .language)
+        self.timezone = try c.decodeIfPresent(String.self, forKey: .timezone)
+        self.hardwareConcurrency = try c.decodeIfPresent(Int.self, forKey: .hardwareConcurrency)
+        self.deviceMemory = try c.decodeIfPresent(Double.self, forKey: .deviceMemory)
+        self.canvasNoise = try c.decodeIfPresent(Bool.self, forKey: .canvasNoise) ?? false
+        self.webglVendor = try c.decodeIfPresent(String.self, forKey: .webglVendor)
+        self.webglRenderer = try c.decodeIfPresent(String.self, forKey: .webglRenderer)
+        self.blockTrackers = try c.decodeIfPresent(Bool.self, forKey: .blockTrackers) ?? true
+        if let u32 = try? c.decodeIfPresent(UInt32.self, forKey: .fingerprintSeed) {
+            self.fingerprintSeed = u32
+        } else if let num = try? c.decodeIfPresent(Double.self, forKey: .fingerprintSeed), num.isFinite, num >= 0 {
+            let clamped = min(Double(UInt32.max), max(0, num))
+            self.fingerprintSeed = UInt32(clamped)
+        } else {
+            self.fingerprintSeed = nil
+        }
+        self.osPreset = try c.decodeIfPresent(String.self, forKey: .osPreset)
+        self.autoAlignProxyGeo = try c.decodeIfPresent(Bool.self, forKey: .autoAlignProxyGeo)
+        self.resolvedGeo = try c.decodeIfPresent(ProxyGeoAlignment.self, forKey: .resolvedGeo)
+    }
 }
 
 struct BrowserProfile: Identifiable, Codable, Equatable, Sendable {
@@ -231,6 +365,7 @@ struct SidebarPluginManifest: Codable, Equatable, Sendable {
     var id: String
     var name: String
     var version: String
+    var specVersion: String?
     var description: String
     var author: String?
     var icon: String?
@@ -241,6 +376,44 @@ struct SidebarPluginManifest: Codable, Equatable, Sendable {
     var contextMenus: [String]?
     var urlMatches: [String]?
     var shortcut: String?
+    var surfaces: [String]?
+    var defaultSurface: String?
+    var commands: [SidebarPluginCommand]?
+    var omnibox: SidebarPluginOmnibox?
+    var fileHandlers: [SidebarPluginFileHandler]?
+    var mcpTools: [SidebarPluginMcpTool]?
+    var provides: [SidebarPluginService]?
+    var consumes: [String]?
+    var updateUrl: String?
+    var publicKey: String?
+}
+
+struct SidebarPluginCommand: Codable, Equatable, Sendable {
+    var id: String
+    var description: String
+    var suggestedKey: String?
+    var global: Bool?
+}
+
+struct SidebarPluginOmnibox: Codable, Equatable, Sendable {
+    var keyword: String
+    var description: String?
+}
+
+struct SidebarPluginFileHandler: Codable, Equatable, Sendable {
+    var accept: [String]
+    var title: String?
+}
+
+struct SidebarPluginMcpTool: Codable, Equatable, Sendable {
+    var name: String
+    var description: String
+    var inputSchema: [String: AnyCodableValue]?
+}
+
+struct SidebarPluginService: Codable, Equatable, Sendable {
+    var name: String
+    var methods: [String]
 }
 
 struct UserscriptMenuCommand: Identifiable, Equatable, Sendable {
@@ -258,6 +431,7 @@ struct SidebarPluginItem: Identifiable, Codable, Equatable, Sendable {
     var enabled: Bool
     var pinned: Bool? = nil
     var kernelGranted: Bool? = nil
+    var grantedKernelPermissions: [String]? = nil
     var disabledProfileIds: [String]?
     var manifest: SidebarPluginManifest
     var html: String

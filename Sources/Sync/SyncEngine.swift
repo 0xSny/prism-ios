@@ -97,6 +97,7 @@ final class SyncEngine: ObservableObject {
     private let cacheDir: URL
     private let cacheWriter = LocalCacheWriter()
     var onRemotePortableSettings: ((PortableSettings) -> Void)?
+    var onProfilesChanged: (() -> Void)?
     var onUserscriptsChanged: (() -> Void)?
     var onSidebarPluginsChanged: (() -> Void)?
 
@@ -225,7 +226,7 @@ final class SyncEngine: ObservableObject {
                 "authKey": derived.authKey,
                 "deviceName": UIDevice.current.name,
                 "platform": "ios",
-                "appVersion": "1.1.4",
+                "appVersion": Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.2.0",
             ])
 
             let (data, resp) = try await URLSession.shared.data(for: req)
@@ -290,7 +291,7 @@ final class SyncEngine: ObservableObject {
                 "authKey": derived.authKey,
                 "deviceName": UIDevice.current.name,
                 "platform": "ios",
-                "appVersion": "1.1.4",
+                "appVersion": Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.2.0",
             ])
 
             let (data, resp) = try await URLSession.shared.data(for: req)
@@ -706,6 +707,9 @@ final class SyncEngine: ObservableObject {
         let storedEnterTopHit = UserDefaults.standard.object(forKey: "prism.omniboxEnterTopHitEnabled") != nil
             ? UserDefaults.standard.bool(forKey: "prism.omniboxEnterTopHitEnabled")
             : false
+        let storedStripTracking = UserDefaults.standard.object(forKey: "prism.stripTrackingParams") != nil
+            ? UserDefaults.standard.bool(forKey: "prism.stripTrackingParams")
+            : true
         let storedTheme = UserDefaults.standard.string(forKey: "prism.theme")
             .flatMap { AppTheme(rawValue: $0) }
         let storedEngine = UserDefaults.standard.string(forKey: "prism.searchEngine")
@@ -715,7 +719,7 @@ final class SyncEngine: ObservableObject {
             theme: storedTheme,
             searchEngine: storedEngine,
             defaultProxyMode: nil,
-            stripTrackingParams: nil,
+            stripTrackingParams: storedStripTracking,
             autoSyncIntervalMinutes: autoSyncIntervalMinutes,
             builtInAdblockEnabled: nil,
             blockRogueAppJumps: storedBlockAppJumps,
@@ -987,6 +991,7 @@ final class SyncEngine: ObservableObject {
         }
         if profChanged {
             profiles = profMap.values.sorted { $0.createdAt < $1.createdAt }
+            onProfilesChanged?()
         }
         if usChanged {
             userscripts = usMap.values.sorted { $0.updatedAt > $1.updatedAt }
@@ -1191,6 +1196,31 @@ final class SyncEngine: ObservableObject {
             updatedHashes: updatedHashes,
             deletedKeys: deletedKeys
         )
+    }
+
+    func upsertProfile(_ profile: BrowserProfile) {
+        let syncId = "profile:\(profile.id)"
+        if let idx = profiles.firstIndex(where: { $0.id == profile.id }) {
+            profiles[idx] = profile
+        } else {
+            profiles.append(profile)
+        }
+        pendingTombstones.removeAll { $0.scope == "profiles" && $0.itemId == syncId }
+        onProfilesChanged?()
+        saveLocalCache()
+        notifyScopeDirty("profiles")
+    }
+
+    func deleteProfile(id: String) {
+        guard id != "default" else { return }
+        let nowMs = Date().timeIntervalSince1970 * 1000
+        let syncId = "profile:\(id)"
+        profiles.removeAll { $0.id == id }
+        pendingTombstones.removeAll { $0.scope == "profiles" && $0.itemId == syncId }
+        pendingTombstones.append(SyncTombstone(scope: "profiles", itemId: syncId, updatedAt: nowMs))
+        onProfilesChanged?()
+        saveLocalCache()
+        notifyScopeDirty("profiles")
     }
 
     func markBookmarkChanged(_ bm: BookmarkItem) {

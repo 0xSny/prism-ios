@@ -13,17 +13,37 @@ enum SidebarPluginMetaParser {
         "toast",
         "tabs.read",
         "tabs.open",
+        "tabs.manage",
+        "bookmarks",
+        "history",
+        "alarms",
+        "bridge",
         "page.read",
         "page.write",
+        "prismPage",
         "files.save",
         "downloads",
         "contextMenu",
+        "contentScripts",
+        "netRules",
+        "bus",
+        "host",
+        "omnibox",
         "kernel.sniff",
         "kernel.input",
         "kernel.dom",
         "kernel.session",
         "kernel.native",
         "kernel.peer",
+        "kernel.intercept",
+        "kernel.media",
+        "kernel.fs",
+        "kernel.automation",
+        "kernel.system",
+        "kernel.profiles",
+        "kernel.vault",
+        "kernel.protocol",
+        "kernel.socket",
     ]
 
     private static let validContextMenus: Set<String> = [
@@ -92,6 +112,9 @@ enum SidebarPluginMetaParser {
         let id = rawId.isEmpty ? slugify(name) : slugify(rawId)
         let rawVer = (obj["version"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let version = rawVer.isEmpty ? "1.0.0" : rawVer
+        let rawSpecVer = (obj["specVersion"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let specVersion = (rawSpecVer?.isEmpty == false) ? rawSpecVer : nil
+        try PrismPluginStaticLinter.assertPasses(rawHtml, specVersion: specVersion)
         let description = (obj["description"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let author = (obj["author"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
         let icon = (obj["icon"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -129,11 +152,20 @@ enum SidebarPluginMetaParser {
             .filter { !$0.isEmpty }
         let rawShortcut = (obj["shortcut"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
         let rawKernelReason = (obj["kernelReason"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let validSurfaces: Set<String> = ["sidebar", "tab", "split", "popover", "newtab", "headless"]
+        let surfaces = (obj["surfaces"] as? [Any])?
+            .compactMap { ($0 as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+            .filter { validSurfaces.contains($0) }
+        let rawDefaultSurface = (obj["defaultSurface"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let defaultSurface = (rawDefaultSurface != nil && validSurfaces.contains(rawDefaultSurface!)) ? rawDefaultSurface! : "popover"
+        let updateUrl = (obj["updateUrl"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let publicKey = (obj["publicKey"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
 
         let manifest = SidebarPluginManifest(
             id: id,
             name: name,
             version: version,
+            specVersion: specVersion,
             description: description,
             author: (author?.isEmpty == false) ? author : nil,
             icon: (icon?.isEmpty == false) ? String(icon!.prefix(16)) : nil,
@@ -143,7 +175,11 @@ enum SidebarPluginMetaParser {
             hostPermissions: (hostPermissions?.isEmpty == false) ? hostPermissions : nil,
             contextMenus: (rawCtx?.isEmpty == false) ? Array(Set(rawCtx!)) : nil,
             urlMatches: (urlMatches?.isEmpty == false) ? urlMatches : nil,
-            shortcut: (rawShortcut?.isEmpty == false) ? String(rawShortcut!.prefix(40)) : nil
+            shortcut: (rawShortcut?.isEmpty == false) ? String(rawShortcut!.prefix(40)) : nil,
+            surfaces: (surfaces?.isEmpty == false) ? Array(Set(surfaces!)) : nil,
+            defaultSurface: defaultSurface,
+            updateUrl: (updateUrl?.isEmpty == false) ? updateUrl : nil,
+            publicKey: (publicKey?.isEmpty == false) ? publicKey : nil
         )
         return (manifest, rawHtml)
     }
@@ -339,6 +375,7 @@ private struct SidebarPluginWebView: UIViewRepresentable {
         wv.isOpaque = false
         wv.backgroundColor = .clear
         context.coordinator.webView = wv
+        context.coordinator.registerLifecycleObservers()
         let html = buildInjectedHtml()
         wv.loadHTMLString(html, baseURL: nil)
         return wv
@@ -350,6 +387,7 @@ private struct SidebarPluginWebView: UIViewRepresentable {
     }
 
     static func dismantleUIView(_ uiView: WKWebView, coordinator: Coordinator) {
+        coordinator.teardown()
         uiView.configuration.userContentController.removeScriptMessageHandler(forName: "prismPluginBridge")
         uiView.stopLoading()
         coordinator.webView = nil
@@ -375,9 +413,12 @@ private struct SidebarPluginWebView: UIViewRepresentable {
             "profileName": profile.name,
             "theme": isDark ? "dark" : "light",
             "language": "zh-CN",
+            "surface": "popover",
+            "isBackground": false,
+            "targetTabId": tabManager.activeTab?.id.uuidString ?? "",
         ]
         let capObj: [String: Any] = [
-            "specVersion": "3.0.0",
+            "specVersion": "3.6",
             "kernelGranted": kernelGranted,
             "sniffMode": "hook-lite",
             "trustedInput": "responder-lite",
@@ -386,6 +427,37 @@ private struct SidebarPluginWebView: UIViewRepresentable {
             "nativeMuxer": true,
             "nativeSqlite": true,
             "peerRelay": true,
+            "fullTabSurface": false,
+            "declarativeContentScripts": true,
+            "declarativeNetRules": true,
+            "eventBridge": true,
+            "tabManagement": true,
+            "backgroundAlarms": false,
+            "managedWebSocket": true,
+            "responseIntercept": false,
+            "tabAudioCapture": false,
+            "authorizedFs": true,
+            "headlessAutomation": false,
+            "nativeOcr": true,
+            "boundCliTools": false,
+            "splitSurface": true,
+            "popoverSurface": true,
+            "newtabSurface": true,
+            "serviceBus": true,
+            "hostCapabilities": true,
+            "omniboxProvider": true,
+            "globalCommands": true,
+            "fileHandlers": true,
+            "mcpToolMount": true,
+            "profileOrchestration": false,
+            "hardwareVault": true,
+            "virtualProtocol": true,
+            "networkSocket": true,
+            "ed25519Updates": true,
+            "wasmSandbox": true,
+            "prismPage": true,
+            "closedShadowUi": true,
+            "stealthClosureBridge": true,
         ]
         let metaData = (try? JSONSerialization.data(withJSONObject: metaObj)) ?? Data("{}".utf8)
         let ctxData = (try? JSONSerialization.data(withJSONObject: ctxObj)) ?? Data("{}".utf8)
@@ -400,25 +472,16 @@ private struct SidebarPluginWebView: UIViewRepresentable {
         let text = isDark ? "#f1f5f9" : "#0f172a"
         let muted = isDark ? "#94a3b8" : "#64748b"
 
+        let prismUiScript = Self.prismUiEngineScript
         let bootstrap = """
+        <meta http-equiv="Content-Security-Policy" content="default-src 'self' 'unsafe-inline' 'unsafe-eval' 'wasm-unsafe-eval' data: blob: prism-ext:; img-src https: http: * data: blob: prism-ext:; media-src https: http: * data: blob: prism-ext:; connect-src * data: blob: ws: wss: prism-ext:;" />
         <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover" />
         <style id="prism-plugin-theme-vars">
-        :root { color-scheme: \(isDark ? "dark" : "light"); --prism-bg:\(bg); --prism-surface:\(surf); --prism-surface-2:\(surf2); --prism-border:\(border); --prism-text:\(text); --prism-text-muted:\(muted); --prism-accent:#4f46e5; --prism-danger:#ef4444; --prism-success:#10b981; }
-        html,body { margin:0; padding:0; background:var(--prism-bg); color:var(--prism-text); font-family:-apple-system,BlinkMacSystemFont,sans-serif; font-size:13px; line-height:1.5; }
-        .prism-app { padding:12px; padding-bottom:calc(20px + env(safe-area-inset-bottom,0px)); display:flex; flex-direction:column; gap:10px; }
-        .prism-card { background:var(--prism-surface); border:1px solid var(--prism-border); border-radius:12px; padding:12px; }
-        .prism-row { display:flex; align-items:center; gap:8px; }
-        .prism-muted { color:var(--prism-text-muted); font-size:12px; }
-        .prism-btn { min-height:36px; padding:0 12px; border-radius:9px; border:1px solid var(--prism-border); background:var(--prism-surface-2); color:var(--prism-text); font-size:12.5px; font-weight:600; touch-action:manipulation; }
-        .prism-btn-primary { background:var(--prism-accent); border-color:transparent; color:#fff; }
-        .prism-input,.prism-textarea,.prism-select { width:100%; box-sizing:border-box; border-radius:9px; border:1px solid var(--prism-border); background:var(--prism-bg); color:var(--prism-text); font-size:13px; padding:8px 10px; }
-        .prism-input,.prism-select { min-height:36px; }
-        .prism-textarea { min-height:88px; }
-        .prism-dropzone { border:1.5px dashed var(--prism-accent); border-radius:12px; padding:18px 12px; text-align:center; background:var(--prism-surface-2); }
-        .prism-badge { display:inline-flex; align-items:center; padding:2px 8px; border-radius:999px; font-size:11px; font-weight:600; background:var(--prism-surface-2); color:var(--prism-text-muted); border:1px solid var(--prism-border); }
-        .prism-code { font-family:ui-monospace,Menlo,monospace; font-size:11.5px; background:var(--prism-surface-2); border:1px solid var(--prism-border); border-radius:8px; padding:8px 10px; white-space:pre-wrap; word-break:break-all; margin:0; }
+        \(Self.prismUiLiquidGlassCss)
         </style>
         <script>
+        document.documentElement.setAttribute('data-prism-theme', '\(isDark ? "dark" : "light")');
+        document.documentElement.setAttribute('data-prism-surface', 'popover');
         (function(){
           'use strict';
           const __META = Object.freeze(\(metaJSON));
@@ -427,7 +490,45 @@ private struct SidebarPluginWebView: UIViewRepresentable {
           const __pending = new Map();
           const __tabActivatedListeners = new Set();
           const __tabUpdatedListeners = new Set();
+          const __bridgeListeners = new Set();
+          const __wsSockets = new Map();
+          const __peerTaskListeners = new Set();
+          const __streamProgressListeners = new Map();
+          const __muxProgressListeners = new Map();
           let __seq = 0;
+          window.__prismPluginKernelEvent = function(ev) {
+            if (!ev) return;
+            if (ev.kind === 'bridge-message') {
+              const reqId = typeof ev.requestId === 'string' ? ev.requestId : '';
+              const payload = { tabId: ev.tabId, frameId: ev.frameId || 0, url: ev.url || '', channel: ev.channel || '', payload: ev.payload };
+              let firstPromise = null;
+              for (const cb of __bridgeListeners) {
+                try {
+                  const r = cb(payload);
+                  if (firstPromise === null) firstPromise = Promise.resolve(r);
+                } catch (err) {
+                  if (firstPromise === null) firstPromise = Promise.reject(err);
+                }
+              }
+              if (reqId) {
+                Promise.resolve(firstPromise).then(
+                  (data) => callHost('bridge.reply', { requestId: reqId, ok: true, data }).catch(() => {}),
+                  (err) => callHost('bridge.reply', { requestId: reqId, ok: false, error: err && err.message ? err.message : String(err) }).catch(() => {})
+                );
+              }
+            } else if (ev.kind === 'ws-event' && ev.socketId) {
+              const sock = __wsSockets.get(ev.socketId);
+              if (sock) sock._dispatch(ev);
+            } else if (ev.kind === 'peer-task' && ev.task) {
+              for (const cb of __peerTaskListeners) { try { cb(ev.task); } catch {} }
+            } else if (ev.kind === 'stream-progress' && ev.taskId) {
+              const cb = __streamProgressListeners.get(ev.taskId);
+              if (cb) { try { cb({ percent: Number(ev.percent ?? 0), transferredBytes: Number(ev.transferredBytes ?? ev.receivedBytes ?? 0), receivedBytes: Number(ev.receivedBytes ?? ev.transferredBytes ?? 0), totalBytes: ev.totalBytes, speedBps: ev.speedBps }); } catch {} }
+            } else if (ev.kind === 'mux-progress' && ev.taskId) {
+              const cb = __muxProgressListeners.get(ev.taskId);
+              if (cb) { try { cb({ percent: Number(ev.percent ?? 0), transferredBytes: Number(ev.transferredBytes ?? 0), totalBytes: ev.totalBytes, speedBps: ev.speedBps }); } catch {} }
+            }
+          };
           window.__prismPluginTabEvent = function(ev) {
             if (!ev) return;
             if (ev.kind === 'activated' && ev.tab) {
@@ -497,7 +598,7 @@ private struct SidebarPluginWebView: UIViewRepresentable {
               const raw = opts.body !== undefined ? opts.body : opts.data;
               bodyPayload = await serializeBody(raw, headers);
             }
-            const res = await callHost('net.request', Object.assign({ method: opts.method || 'GET', url: String(opts.url), headers, unsafeHeaders: opts.unsafeHeaders || undefined, proxy: opts.proxy || undefined, timeout: opts.timeout || 30000, responseType: opts.responseType }, bodyPayload));
+            const res = await callHost('net.request', Object.assign({ method: opts.method || 'GET', url: String(opts.url), requestId: opts.requestId ? String(opts.requestId) : undefined, headers, unsafeHeaders: opts.unsafeHeaders || undefined, proxy: opts.proxy || undefined, timeout: opts.timeout || 30000, responseType: opts.responseType }, bodyPayload));
             const rt = String(opts.responseType || '').toLowerCase();
             let parsedData = res.responseText;
             if (rt === 'arraybuffer' && res.base64Body) parsedData = b64ToUint8(res.base64Body).buffer;
@@ -521,11 +622,46 @@ private struct SidebarPluginWebView: UIViewRepresentable {
               getStatus: () => callHost('permissions.getStatus', {}),
               requestKernelAccess: async (reason) => {
                 const res = await callHost('permissions.requestKernelAccess', { reason: reason || '' });
-                if (res && res.granted) __kernelGranted = true;
+                if (res && res.granted) {
+                  __kernelGranted = true;
+                  try { window.dispatchEvent(new CustomEvent('prism:kernel-status', { detail: { kernelGranted: true, kernelUnlocked: true } })); } catch {}
+                }
                 return res;
               },
             }),
-            net: Object.freeze({ request: netRequest, fetch: netRequest }),
+            net: Object.freeze({
+              request: netRequest,
+              abort: (requestId) => callHost('net.abort', { requestId: String(requestId || '') }),
+              openWebSocket: async (opts) => {
+                const o = opts && typeof opts === 'object' ? opts : {};
+                const openRes = await callHost('net.ws.open', {
+                  url: String(o.url || ''),
+                  protocols: Array.isArray(o.protocols) ? o.protocols : undefined,
+                  headers: o.headers && typeof o.headers === 'object' ? o.headers : undefined,
+                  proxy: o.proxy,
+                });
+                const socketId = openRes && openRes.socketId ? String(openRes.socketId) : '';
+                const openCbs = new Set(), msgCbs = new Set(), closeCbs = new Set(), errCbs = new Set();
+                const sock = Object.freeze({
+                  socketId,
+                  send: (data) => callHost('net.ws.send', { socketId, data: String(data ?? ''), isBinary: false }),
+                  close: (code, reason) => callHost('net.ws.close', { socketId, code, reason }),
+                  onOpen: (cb) => { if (typeof cb === 'function') openCbs.add(cb); return () => openCbs.delete(cb); },
+                  onMessage: (cb) => { if (typeof cb === 'function') msgCbs.add(cb); return () => msgCbs.delete(cb); },
+                  onClose: (cb) => { if (typeof cb === 'function') closeCbs.add(cb); return () => closeCbs.delete(cb); },
+                  onError: (cb) => { if (typeof cb === 'function') errCbs.add(cb); return () => errCbs.delete(cb); },
+                });
+                __wsSockets.set(socketId, {
+                  _dispatch: (ev) => {
+                    if (ev.event === 'open') { for (const cb of openCbs) try { cb(); } catch {} }
+                    else if (ev.event === 'message') { for (const cb of msgCbs) try { cb({ data: ev.data, isBinary: Boolean(ev.isBinary) }); } catch {} }
+                    else if (ev.event === 'close') { __wsSockets.delete(socketId); for (const cb of closeCbs) try { cb({ code: ev.code || 1000, reason: ev.reason || '' }); } catch {} }
+                    else if (ev.event === 'error') { for (const cb of errCbs) try { cb(new Error(ev.error || 'WebSocket error')); } catch {} }
+                  }
+                });
+                return sock;
+              }
+            }),
             clipboard: Object.freeze({
               writeText: (text) => callHost('clipboard.writeText', { text: String(text ?? '') }),
               readText: () => callHost('clipboard.readText', {}),
@@ -558,41 +694,134 @@ private struct SidebarPluginWebView: UIViewRepresentable {
               getAll: () => callHost('storage.getAll', {}),
               clear: () => callHost('storage.clear', {}),
             }),
-            ui: Object.freeze({ toast: (m, k) => callHost('ui.toast', { message: String(m ?? ''), kind: k || 'info' }) }),
+            ui: Object.freeze({
+              toast: (m, k) => callHost('ui.toast', { message: String(m ?? ''), kind: k || 'info' }),
+              notify: (opts) => callHost('ui.notify', opts && typeof opts === 'object' ? opts : { title: String(opts ?? '') }),
+              openSplit: (opts) => callHost('ui.openSplit', opts || {}),
+              closeSplit: () => callHost('ui.closeSplit', {}),
+              openPopover: (opts) => callHost('ui.openPopover', opts || {}),
+              closePopover: () => callHost('ui.closePopover', {}),
+              setBadge: (opts) => callHost('ui.setBadge', opts || {}),
+              onCommand: (cb) => () => {},
+              onFileOpened: (cb) => () => {},
+              onShareReceived: (cb) => () => {},
+            }),
+            bus: Object.freeze({
+              listServices: () => callHost('bus.listServices', {}),
+              registerService: (service, methods) => callHost('bus.registerService', { service: String(service ?? ''), methods: methods && typeof methods === 'object' ? Object.keys(methods) : [] }),
+              call: (service, method, args) => callHost('bus.call', { service: String(service ?? ''), method: String(method ?? ''), args: Array.isArray(args) ? args : [] }),
+              broadcast: (topic, payload) => callHost('bus.broadcast', { topic: String(topic ?? ''), payload }),
+              onMessage: (cb) => () => {},
+            }),
+            omnibox: Object.freeze({
+              onQuery: (cb) => () => {},
+            }),
+            host: Object.freeze({
+              subtitles: Object.freeze({
+                getCues: () => Promise.resolve([]),
+                onCue: () => () => {},
+              }),
+              translate: (text, targetLang) => callHost('host.translate', { text, targetLang: targetLang || 'zh-CN' }),
+              llm: Object.freeze({
+                chat: (messages, opts) => callHost('host.llm.chat', Object.assign({ messages: Array.isArray(messages) ? messages : [] }, opts || {})),
+              }),
+              archive: Object.freeze({
+                zip: () => Promise.reject(new Error('host.archive is desktop-only')),
+                unzip: () => Promise.reject(new Error('host.archive is desktop-only')),
+              }),
+              crypto: Object.freeze({
+                hash: (algorithm, data) => callHost('host.crypto.hash', { algorithm: String(algorithm || 'sha256'), data }),
+                hmac: (algorithm, key, data) => callHost('host.crypto.hmac', { algorithm: String(algorithm || 'sha256'), key, data }),
+                randomBytes: (length) => callHost('host.crypto.randomBytes', { length: Number(length) || 32 }),
+              }),
+              onMcpToolCall: (toolName, cb) => () => {},
+            }),
             tabs: Object.freeze({
               getActive: () => callHost('tabs.getActive', {}),
               list: () => callHost('tabs.list', {}),
               open: (url, o) => callHost('tabs.open', { url: String(url), active: !(o && o.active === false) }),
+              reload: (tabId, opts) => callHost('tabs.reload', Object.assign({ tabId: tabId ? String(tabId) : '' }, opts || {})),
+              close: (tabId) => callHost('tabs.close', { tabId: String(tabId ?? '') }),
+              update: (tabId, patch) => callHost('tabs.update', Object.assign({ tabId: String(tabId ?? '') }, patch || {})),
               onActivated: (cb) => { if (typeof cb !== 'function') return () => {}; __tabActivatedListeners.add(cb); return () => __tabActivatedListeners.delete(cb); },
               onUpdated: (cb) => { if (typeof cb !== 'function') return () => {}; __tabUpdatedListeners.add(cb); return () => __tabUpdatedListeners.delete(cb); },
             }),
             page: Object.freeze({
-              getMarkdown: () => callHost('page.getMarkdown', {}),
-              getSelection: () => callHost('page.getSelection', {}),
-              captureScreenshot: async () => {
-                const res = await callHost('page.captureScreenshot', {});
+              getMarkdown: (opts) => callHost('page.getMarkdown', { tabId: opts && opts.tabId ? String(opts.tabId) : undefined }),
+              getSelection: (opts) => callHost('page.getSelection', { tabId: opts && opts.tabId ? String(opts.tabId) : undefined }),
+              captureScreenshot: async (opts) => {
+                const res = await callHost('page.captureScreenshot', { tabId: opts && opts.tabId ? String(opts.tabId) : undefined });
                 if (!res) return null;
                 const blob = new Blob([b64ToUint8(res.base64)], { type: res.mime || 'image/png' });
                 let file = blob;
                 try { file = new File([blob], res.filename || 'screenshot.png', { type: res.mime || 'image/png' }); } catch {}
                 return Object.assign({}, res, { blob, file });
               },
-              queryAll: (selector, opts) => callHost('page.queryAll', { selector: String(selector ?? ''), opts: opts || {} }),
-              getPageMeta: () => callHost('page.getPageMeta', {}),
-              replaceSelection: (text, opts) => callHost('page.replaceSelection', { text: String(text ?? ''), opts: opts || {} }),
-              fill: (selector, value) => callHost('page.fill', { selector: String(selector ?? ''), value: String(value ?? '') }),
-              insertCss: (css, opts) => callHost('page.insertCss', { css: String(css ?? ''), id: opts && opts.id ? String(opts.id) : undefined }),
-              removeCss: (styleId) => callHost('page.removeCss', { styleId: String(styleId ?? '') }),
+              queryAll: (selector, opts) => callHost('page.queryAll', { selector: String(selector ?? ''), opts: opts || {}, tabId: opts && opts.tabId ? String(opts.tabId) : undefined }),
+              getPageMeta: (opts) => callHost('page.getPageMeta', { tabId: opts && opts.tabId ? String(opts.tabId) : undefined }),
+              replaceSelection: (text, opts) => callHost('page.replaceSelection', { text: String(text ?? ''), opts: opts || {}, tabId: opts && opts.tabId ? String(opts.tabId) : undefined }),
+              fill: (selector, value, opts) => callHost('page.fill', { selector: String(selector ?? ''), value: String(value ?? ''), tabId: opts && opts.tabId ? String(opts.tabId) : undefined }),
+              insertCss: (css, opts) => callHost('page.insertCss', { css: String(css ?? ''), id: opts && opts.id ? String(opts.id) : undefined, tabId: opts && opts.tabId ? String(opts.tabId) : undefined }),
+              removeCss: (styleId, opts) => callHost('page.removeCss', { styleId: String(styleId ?? ''), tabId: opts && opts.tabId ? String(opts.tabId) : undefined }),
             }),
             downloads: Object.freeze({
               enqueue: (opts) => callHost('downloads.enqueue', opts || {}),
             }),
             files: Object.freeze({
-              save: () => Promise.resolve({ ok: false, error: 'Use share sheet on iOS' }),
+              save: async (opts) => {
+                const o = opts && typeof opts === 'object' ? opts : {};
+                const filename = String(o.filename || 'export.txt');
+                if (typeof Blob !== 'undefined' && o.blob instanceof Blob) {
+                  const ab = await o.blob.arrayBuffer();
+                  const u8 = new Uint8Array(ab);
+                  let bin = '';
+                  for (let i = 0; i < u8.length; i += 8192) bin += String.fromCharCode.apply(null, u8.subarray(i, i + 8192));
+                  return callHost('files.save', { filename, base64: btoa(bin), mime: o.blob.type || o.mime });
+                }
+                return callHost('files.save', {
+                  filename,
+                  text: typeof o.text === 'string' ? o.text : undefined,
+                  base64: typeof o.base64 === 'string' ? o.base64 : undefined,
+                  mime: typeof o.mime === 'string' ? o.mime : undefined,
+                });
+              },
+            }),
+            bridge: Object.freeze({
+              sendToTab: (tabId, channel, payload) => callHost('bridge.sendToTab', { tabId: tabId ? String(tabId) : '', channel: String(channel ?? ''), payload }),
+              onMessage: (cb) => { if (typeof cb !== 'function') return () => {}; __bridgeListeners.add(cb); return () => __bridgeListeners.delete(cb); },
+            }),
+            contentScripts: Object.freeze({
+              setConfig: (config) => callHost('contentScripts.setConfig', { config: config || {} }),
+              getConfig: () => callHost('contentScripts.getConfig', {}),
+              setGlobalCss: (rules) => callHost('contentScripts.setGlobalCss', { rules: rules || [] }),
+              getGlobalCss: () => callHost('contentScripts.getGlobalCss', {}),
+            }),
+            netRules: Object.freeze({
+              setRules: (rules) => callHost('netRules.setRules', { rules: rules || [] }),
+              getRules: () => callHost('netRules.getRules', {}),
+              clearRules: () => callHost('netRules.clearRules', {}),
+            }),
+            bookmarks: Object.freeze({
+              list: (parentId) => callHost('bookmarks.list', { parentId: parentId ?? null }),
+              search: (query) => callHost('bookmarks.search', { query: String(query ?? '') }),
+              create: (input) => callHost('bookmarks.create', input || {}),
+              update: (id, patch) => callHost('bookmarks.update', Object.assign({ id: String(id ?? '') }, patch || {})),
+              remove: (id) => callHost('bookmarks.remove', { id: String(id ?? '') }),
+            }),
+            history: Object.freeze({
+              search: (query) => callHost('history.search', query && typeof query === 'object' ? query : { text: String(query ?? '') }),
+              deleteUrl: (url) => callHost('history.deleteUrl', { url: String(url ?? '') }),
+              deleteRange: (range) => callHost('history.deleteRange', range || {}),
+            }),
+            alarms: Object.freeze({
+              set: () => Promise.reject(new Error('Background alarms are desktop-only')),
+              clear: () => Promise.resolve(0),
+              list: () => Promise.resolve([]),
+              onAlarm: () => () => {},
             }),
             kernel: Object.freeze({
               sniff: Object.freeze({
-                watch: (filter) => callHost('kernel.sniff.watch', { filter: filter || {} }),
+                watch: (filter, cb) => callHost('kernel.sniff.watch', { filter: filter || {} }),
                 unwatch: (watchId) => callHost('kernel.sniff.unwatch', { watchId }),
                 onEvent: () => () => {},
               }),
@@ -604,10 +833,10 @@ private struct SidebarPluginWebView: UIViewRepresentable {
                 keyPress: (key, opts) => callHost('kernel.input.keyPress', { key: String(key ?? ''), opts: opts || {} }),
               }),
               dom: Object.freeze({
-                listFrames: () => callHost('kernel.dom.listFrames', {}),
-                queryDeep: (selector, opts) => callHost('kernel.dom.queryDeep', { selector: String(selector ?? ''), opts: opts || {} }),
-                evalInFrame: (frameId, expression) => callHost('kernel.dom.evalInFrame', { frameId: String(frameId ?? ''), expression: String(expression ?? '') }),
-                setAntiDebugBypass: (enabled) => callHost('kernel.dom.setAntiDebugBypass', { enabled: Boolean(enabled) }),
+                listFrames: (opts) => callHost('kernel.dom.listFrames', { tabId: opts && opts.tabId ? String(opts.tabId) : undefined }),
+                queryDeep: (selector, opts) => callHost('kernel.dom.queryDeep', { selector: String(selector ?? ''), opts: opts || {}, tabId: opts && opts.tabId ? String(opts.tabId) : undefined }),
+                evalInFrame: (frameId, expression, opts) => callHost('kernel.dom.evalInFrame', { frameId: String(frameId ?? ''), expression: String(expression ?? ''), tabId: opts && opts.tabId ? String(opts.tabId) : undefined }),
+                setAntiDebugBypass: (enabled, opts) => callHost('kernel.dom.setAntiDebugBypass', { enabled: Boolean(enabled), tabId: opts && opts.tabId ? String(opts.tabId) : undefined }),
                 captureFullPage: (opts) => callHost('kernel.dom.captureFullPage', opts || {}),
               }),
               session: Object.freeze({
@@ -617,8 +846,27 @@ private struct SidebarPluginWebView: UIViewRepresentable {
                 runInProfile: (profileId, url, opts) => callHost('kernel.session.runInProfile', { profileId: String(profileId ?? ''), url: String(url ?? ''), opts: opts || {} }),
               }),
               native: Object.freeze({
-                streamDownload: (opts) => callHost('kernel.native.streamDownload', opts || {}),
-                muxMedia: (opts) => callHost('kernel.native.muxMedia', opts || {}),
+                streamDownload: async (opts) => {
+                  const o = Object.assign({}, opts || {});
+                  const onProg = typeof o.onProgress === 'function' ? o.onProgress : null;
+                  delete o.onProgress;
+                  const tid = o.taskId ? String(o.taskId) : (onProg ? ('st_' + (++__seq) + '_' + Date.now()) : undefined);
+                  if (tid) o.taskId = tid;
+                  if (tid && onProg) __streamProgressListeners.set(tid, onProg);
+                  try { return await callHost('kernel.native.streamDownload', o); }
+                  finally { if (tid && onProg) __streamProgressListeners.delete(tid); }
+                },
+                muxMedia: async (opts) => {
+                  const o = Object.assign({}, opts || {});
+                  const onProg = typeof o.onProgress === 'function' ? o.onProgress : null;
+                  delete o.onProgress;
+                  const tid = o.taskId ? String(o.taskId) : (onProg ? ('mx_' + (++__seq) + '_' + Date.now()) : undefined);
+                  if (tid) o.taskId = tid;
+                  if (tid && onProg) __muxProgressListeners.set(tid, onProg);
+                  try { return await callHost('kernel.native.muxMedia', o); }
+                  finally { if (tid && onProg) __muxProgressListeners.delete(tid); }
+                },
+                cancelTask: (taskId) => callHost('kernel.native.cancelTask', { taskId: String(taskId || '') }),
                 sqlite: Object.freeze({
                   exec: (sql, params) => callHost('kernel.native.sqlite.exec', { sql: String(sql ?? ''), params: params || [] }),
                   query: (sql, params) => callHost('kernel.native.sqlite.query', { sql: String(sql ?? ''), params: params || [] }),
@@ -629,11 +877,39 @@ private struct SidebarPluginWebView: UIViewRepresentable {
                 listDevices: () => callHost('kernel.peer.listDevices', {}),
                 dispatchTask: (opts) => callHost('kernel.peer.dispatchTask', opts || {}),
                 pushInputToPeer: (opts) => callHost('kernel.peer.pushInputToPeer', opts || {}),
-                onTask: () => () => {},
+                onTask: (cb) => { if (typeof cb !== 'function') return () => {}; __peerTaskListeners.add(cb); return () => __peerTaskListeners.delete(cb); },
+              }),
+              fs: Object.freeze({
+                authorizeDirectory: (opts) => callHost('kernel.fs.authorizeDirectory', opts || {}),
+                listMounts: () => callHost('kernel.fs.listMounts', {}),
+                revokeMount: (mountId) => callHost('kernel.fs.revokeMount', { mountId: String(mountId ?? '') }),
+                readFile: (mountId, relPath, encoding) => callHost('kernel.fs.readFile', { mountId: String(mountId ?? ''), relPath: String(relPath ?? ''), encoding }),
+                writeFile: (mountId, relPath, opts) => callHost('kernel.fs.writeFile', Object.assign({ mountId: String(mountId ?? ''), relPath: String(relPath ?? '') }, opts || {})),
+                readDir: (mountId, relPath) => callHost('kernel.fs.readDir', { mountId: String(mountId ?? ''), relPath: relPath ? String(relPath) : '' }),
+                stat: (mountId, relPath) => callHost('kernel.fs.stat', { mountId: String(mountId ?? ''), relPath: String(relPath ?? '') }),
+                remove: (mountId, relPath) => callHost('kernel.fs.remove', { mountId: String(mountId ?? ''), relPath: String(relPath ?? '') }),
+                watch: () => Promise.reject(new Error('fs.watch is desktop-only')),
+                unwatch: () => Promise.resolve({ ok: true }),
+              }),
+              system: Object.freeze({
+                ocr: async (opts) => {
+                  const o = opts && typeof opts === 'object' ? opts : {};
+                  if (typeof Blob !== 'undefined' && o.blob instanceof Blob) {
+                    const ab = await o.blob.arrayBuffer();
+                    const u8 = new Uint8Array(ab);
+                    let bin = '';
+                    for (let i = 0; i < u8.length; i += 8192) bin += String.fromCharCode.apply(null, u8.subarray(i, i + 8192));
+                    return callHost('kernel.system.ocr', { base64: btoa(bin), lang: o.lang });
+                  }
+                  return callHost('kernel.system.ocr', o);
+                },
+                watchClipboard: () => Promise.reject(new Error('watchClipboard is desktop-only')),
+                execBoundTool: () => Promise.reject(new Error('execBoundTool is desktop-only')),
               }),
             }),
           });
         })();
+        \(prismUiScript)
         </script>
         """
 
@@ -653,6 +929,42 @@ private struct SidebarPluginWebView: UIViewRepresentable {
         let onToast: (String) -> Void
         let onKernelRequest: (@escaping (Bool) -> Void) -> Void
         weak var webView: WKWebView?
+        private let token = UUID().uuidString
+        private let wsManager = PluginWebSocketManager()
+        private var pendingBridgeReplies: [String: (Result<Any?, Error>) -> Void] = [:]
+        private var observerTokens: [NSObjectProtocol] = []
+        private var activeNetTasks: [String: URLSessionDataTask] = [:]
+        private var activeNativeTasks: [String: URLSessionDataTask] = [:]
+        private lazy var pluginTempDir: URL = {
+            FileManager.default.temporaryDirectory
+                .appendingPathComponent("prism-plugin-temp", isDirectory: true)
+                .appendingPathComponent(plugin.id.replacingOccurrences(of: "/", with: "_"), isDirectory: true)
+        }()
+
+        private func resolveTempOrDocsPath(_ rawPath: String, docsDir: URL) -> URL {
+            let trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.hasPrefix("@temp/") {
+                let rel = String(trimmed.dropFirst("@temp/".count))
+                let safeRel = (rel as NSString).lastPathComponent
+                try? FileManager.default.createDirectory(at: pluginTempDir, withIntermediateDirectories: true)
+                return pluginTempDir.appendingPathComponent(safeRel.isEmpty ? "temp.bin" : safeRel)
+            }
+            if trimmed.hasPrefix("/") {
+                return URL(fileURLWithPath: trimmed)
+            }
+            let safeName = (trimmed as NSString).lastPathComponent
+            return docsDir.appendingPathComponent(safeName.isEmpty ? "download.bin" : safeName)
+        }
+
+        @MainActor
+        private func resolveTargetWebView(tabId: String?) -> WKWebView? {
+            if let tid = tabId?.trimmingCharacters(in: .whitespacesAndNewlines), !tid.isEmpty,
+               let uuid = UUID(uuidString: tid),
+               let tab = tabManager.tabs.first(where: { $0.id == uuid && $0.profileId == profile.id }) {
+                return tab.webView
+            }
+            return tabManager.activeTab?.webView
+        }
 
         init(
             plugin: SidebarPluginItem,
@@ -668,6 +980,65 @@ private struct SidebarPluginWebView: UIViewRepresentable {
             self.tabManager = tabManager
             self.onToast = onToast
             self.onKernelRequest = onKernelRequest
+        }
+
+        func registerLifecycleObservers() {
+            PluginBridgeRouter.shared.registerActivePlugin(
+                token: token,
+                pluginId: plugin.id,
+                profileId: profile.id
+            ) { [weak self] eventPayload, completion in
+                guard let self, let reqId = eventPayload["requestId"] as? String else {
+                    completion(.failure(NSError(domain: "PrismBridge", code: 1, userInfo: [NSLocalizedDescriptionKey: "Coordinator gone"])))
+                    return
+                }
+                self.pendingBridgeReplies[reqId] = completion
+                self.emitKernelEvent(eventPayload)
+            }
+
+            let tabObs = NotificationCenter.default.addObserver(
+                forName: Notification.Name("PrismPluginTabActivated"),
+                object: nil,
+                queue: .main
+            ) { [weak self] note in
+                guard let self, let info = note.userInfo else { return }
+                let ev: [String: Any] = ["kind": "activated", "tab": info]
+                if let data = try? JSONSerialization.data(withJSONObject: ev),
+                   let json = String(data: data, encoding: .utf8) {
+                    self.webView?.evaluateJavaScript("window.__prismPluginTabEvent && window.__prismPluginTabEvent(\(json));", completionHandler: nil)
+                }
+            }
+            let peerObs = NotificationCenter.default.addObserver(
+                forName: Notification.Name("PrismPeerTaskIncoming"),
+                object: nil,
+                queue: .main
+            ) { [weak self] note in
+                guard let self, let info = note.userInfo else { return }
+                self.emitKernelEvent(["kind": "peer-task", "task": info])
+            }
+            observerTokens = [tabObs, peerObs]
+        }
+
+        func teardown() {
+            PluginBridgeRouter.shared.unregisterActivePlugin(token: token)
+            wsManager.closeAll()
+            for task in activeNetTasks.values { task.cancel() }
+            activeNetTasks.removeAll()
+            for task in activeNativeTasks.values { task.cancel() }
+            activeNativeTasks.removeAll()
+            try? FileManager.default.removeItem(at: pluginTempDir)
+            for obs in observerTokens {
+                NotificationCenter.default.removeObserver(obs)
+            }
+            observerTokens.removeAll()
+        }
+
+        private func emitKernelEvent(_ payload: [String: Any]) {
+            guard let data = try? JSONSerialization.data(withJSONObject: payload),
+                  let json = String(data: data, encoding: .utf8) else { return }
+            Task { @MainActor in
+                self.webView?.evaluateJavaScript("window.__prismPluginKernelEvent && window.__prismPluginKernelEvent(\(json));", completionHandler: nil)
+            }
         }
 
         private func hasPerm(_ p: String) -> Bool {
@@ -862,8 +1233,9 @@ private struct SidebarPluginWebView: UIViewRepresentable {
 
             case "page.getSelection":
                 guard hasPerm("page.read") else { return reply(id, ok: false, error: "Permission page.read denied") }
+                let targetTabId = params["tabId"] as? String
                 Task { @MainActor in
-                    guard let activeWv = self.tabManager.activeTab?.webView else {
+                    guard let activeWv = self.resolveTargetWebView(tabId: targetTabId) else {
                         return self.reply(id, ok: true, data: "")
                     }
                     activeWv.evaluateJavaScript("String(window.getSelection ? window.getSelection().toString() : '')") { val, _ in
@@ -873,8 +1245,9 @@ private struct SidebarPluginWebView: UIViewRepresentable {
 
             case "page.getMarkdown":
                 guard hasPerm("page.read") else { return reply(id, ok: false, error: "Permission page.read denied") }
+                let targetTabId = params["tabId"] as? String
                 Task { @MainActor in
-                    guard let activeWv = self.tabManager.activeTab?.webView else {
+                    guard let activeWv = self.resolveTargetWebView(tabId: targetTabId) else {
                         return self.reply(id, ok: true, data: ["ok": false, "error": "No active page"])
                     }
                     let js = "(() => ({ ok: true, title: document.title, url: location.href, markdown: (document.body && document.body.innerText) || '' }))()"
@@ -889,8 +1262,9 @@ private struct SidebarPluginWebView: UIViewRepresentable {
 
             case "page.captureScreenshot":
                 guard hasPerm("page.read") else { return reply(id, ok: false, error: "Permission page.read denied") }
+                let targetTabId = params["tabId"] as? String
                 Task { @MainActor in
-                    guard let activeWv = self.tabManager.activeTab?.webView else {
+                    guard let activeWv = self.resolveTargetWebView(tabId: targetTabId) else {
                         return self.reply(id, ok: true, data: NSNull())
                     }
                     activeWv.takeSnapshot(with: nil) { image, _ in
@@ -914,6 +1288,16 @@ private struct SidebarPluginWebView: UIViewRepresentable {
             case "net.request":
                 guard hasPerm("net") else { return reply(id, ok: false, error: "Permission net denied") }
                 handleNetRequest(id: id, params: params)
+
+            case "net.abort":
+                guard hasPerm("net") else { return reply(id, ok: false, error: "Permission net denied") }
+                let reqId = (params["requestId"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                if let task = activeNetTasks.removeValue(forKey: reqId) {
+                    task.cancel()
+                    reply(id, ok: true, data: true)
+                } else {
+                    reply(id, ok: true, data: false)
+                }
 
             case "page.queryAll":
                 guard hasPerm("page.read") else { return reply(id, ok: false, error: "Permission page.read denied") }
@@ -956,8 +1340,9 @@ private struct SidebarPluginWebView: UIViewRepresentable {
                   } catch (e) { return { ok: false, items: [], error: String(e) }; }
                 })()
                 """
+                let targetTabId = params["tabId"] as? String
                 Task { @MainActor in
-                    guard let activeWv = self.tabManager.activeTab?.webView else {
+                    guard let activeWv = self.resolveTargetWebView(tabId: targetTabId) else {
                         return self.reply(id, ok: true, data: ["ok": false, "items": [], "error": "No active page"])
                     }
                     activeWv.evaluateJavaScript(qJs) { val, err in
@@ -968,6 +1353,7 @@ private struct SidebarPluginWebView: UIViewRepresentable {
 
             case "page.getPageMeta":
                 guard hasPerm("page.read") else { return reply(id, ok: false, error: "Permission page.read denied") }
+                let targetTabId = params["tabId"] as? String
                 let metaJs = """
                 (() => {
                   try {
@@ -995,7 +1381,7 @@ private struct SidebarPluginWebView: UIViewRepresentable {
                 })()
                 """
                 Task { @MainActor in
-                    guard let activeWv = self.tabManager.activeTab?.webView else {
+                    guard let activeWv = self.resolveTargetWebView(tabId: targetTabId) else {
                         return self.reply(id, ok: true, data: ["ok": false, "title": "", "url": "", "selection": "", "images": [], "media": []])
                     }
                     activeWv.evaluateJavaScript(metaJs) { val, _ in
@@ -1005,6 +1391,7 @@ private struct SidebarPluginWebView: UIViewRepresentable {
 
             case "page.replaceSelection":
                 guard hasPerm("page.write") else { return reply(id, ok: false, error: "Permission page.write denied") }
+                let targetTabId = params["tabId"] as? String
                 let text = params["text"] as? String ?? ""
                 let opts = params["opts"] as? [String: Any] ?? [:]
                 let mode = (opts["mode"] as? String) ?? "replace"
@@ -1042,7 +1429,7 @@ private struct SidebarPluginWebView: UIViewRepresentable {
                 })()
                 """
                 Task { @MainActor in
-                    guard let activeWv = self.tabManager.activeTab?.webView else {
+                    guard let activeWv = self.resolveTargetWebView(tabId: targetTabId) else {
                         if fallbackClip { UIPasteboard.general.string = text; return self.reply(id, ok: true, data: ["ok": true, "targetKind": "clipboard"]) }
                         return self.reply(id, ok: true, data: ["ok": false, "targetKind": "none"])
                     }
@@ -1058,6 +1445,7 @@ private struct SidebarPluginWebView: UIViewRepresentable {
 
             case "page.fill":
                 guard hasPerm("page.write") else { return reply(id, ok: false, error: "Permission page.write denied") }
+                let targetTabId = params["tabId"] as? String
                 let sel = params["selector"] as? String ?? ""
                 let valStr = params["value"] as? String ?? ""
                 let fData = (try? JSONSerialization.data(withJSONObject: [sel, valStr])) ?? Data("[\"\",\"\"]".utf8)
@@ -1083,7 +1471,7 @@ private struct SidebarPluginWebView: UIViewRepresentable {
                 })()
                 """
                 Task { @MainActor in
-                    guard let activeWv = self.tabManager.activeTab?.webView else {
+                    guard let activeWv = self.resolveTargetWebView(tabId: targetTabId) else {
                         return self.reply(id, ok: true, data: ["ok": false, "error": "No active page"])
                     }
                     activeWv.evaluateJavaScript(fillJs) { val, _ in
@@ -1093,6 +1481,7 @@ private struct SidebarPluginWebView: UIViewRepresentable {
 
             case "page.insertCss":
                 guard hasPerm("page.write") else { return reply(id, ok: false, error: "Permission page.write denied") }
+                let targetTabId = params["tabId"] as? String
                 let css = params["css"] as? String ?? ""
                 let styleId = (params["id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
                 let sid = (styleId?.isEmpty == false) ? styleId! : String(UUID().uuidString.prefix(8))
@@ -1109,18 +1498,19 @@ private struct SidebarPluginWebView: UIViewRepresentable {
                 })()
                 """
                 Task { @MainActor in
-                    self.tabManager.activeTab?.webView?.evaluateJavaScript(cssJs, completionHandler: nil)
+                    self.resolveTargetWebView(tabId: targetTabId)?.evaluateJavaScript(cssJs, completionHandler: nil)
                     self.reply(id, ok: true, data: ["ok": true, "styleId": sid])
                 }
 
             case "page.removeCss":
                 guard hasPerm("page.write") else { return reply(id, ok: false, error: "Permission page.write denied") }
+                let targetTabId = params["tabId"] as? String
                 let sid = params["styleId"] as? String ?? ""
                 let domId = "prism-plugin-css-\(plugin.id)-\(sid)"
                 let rData = (try? JSONSerialization.data(withJSONObject: [domId])) ?? Data("[\"\"]".utf8)
                 let rJson = String(data: rData, encoding: .utf8) ?? "[\"\"]"
                 Task { @MainActor in
-                    self.tabManager.activeTab?.webView?.evaluateJavaScript("(() => { const el = document.getElementById((\(rJson))[0]); if (el) { el.remove(); return true; } return false; })()", completionHandler: nil)
+                    self.resolveTargetWebView(tabId: targetTabId)?.evaluateJavaScript("(() => { const el = document.getElementById((\(rJson))[0]); if (el) { el.remove(); return true; } return false; })()", completionHandler: nil)
                     self.reply(id, ok: true, data: true)
                 }
 
@@ -1144,10 +1534,13 @@ private struct SidebarPluginWebView: UIViewRepresentable {
             case "permissions.getStatus":
                 let kernelPerms = plugin.manifest.permissions.filter { $0.hasPrefix("kernel.") }
                 let granted = plugin.kernelGranted == true
+                let lockedKernel = granted ? [] : kernelPerms
                 reply(id, ok: true, data: [
                     "standard": plugin.manifest.permissions.filter { !$0.hasPrefix("kernel.") },
                     "kernel": kernelPerms,
+                    "lockedKernel": lockedKernel,
                     "kernelGranted": granted,
+                    "kernelUnlocked": lockedKernel.isEmpty,
                 ])
 
             case "permissions.requestKernelAccess":
@@ -1210,15 +1603,39 @@ private struct SidebarPluginWebView: UIViewRepresentable {
                     }
                 }
 
-            case "kernel.dom.listFrames", "kernel.dom.queryDeep", "kernel.dom.evalInFrame", "kernel.dom.setAntiDebugBypass":
+            case "kernel.dom.listFrames", "kernel.dom.queryDeep", "kernel.dom.setAntiDebugBypass":
                 guard requireKernelPerm("kernel.dom", id: id) else { return }
                 reply(id, ok: true, data: ["ok": false, "unsupported": true, "error": "Deep cross-origin frame/CDP DOM pierce is desktop-only"])
 
+            case "kernel.dom.evalInFrame":
+                guard requireKernelPerm("kernel.dom", id: id) else { return }
+                let targetTabId = params["tabId"] as? String
+                let frameId = (params["frameId"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                let expression = params["expression"] as? String ?? ""
+                guard frameId.isEmpty || frameId == "main" || frameId == "0" else {
+                    return reply(id, ok: true, data: ["ok": false, "unsupported": true, "error": "Subframe evalInFrame is desktop-only; pass empty frameId for main frame on iOS"])
+                }
+                Task { @MainActor in
+                    guard let wv = self.resolveTargetWebView(tabId: targetTabId) else {
+                        return self.reply(id, ok: true, data: ["ok": false, "error": "No active tab"])
+                    }
+                    wv.evaluateJavaScript(expression, in: nil, in: .page) { result in
+                        switch result {
+                        case .success(let val):
+                            let safe = Self.sanitizeJSONValue(val)
+                            self.reply(id, ok: true, data: ["ok": true, "result": safe, "value": safe])
+                        case .failure(let err):
+                            self.reply(id, ok: true, data: ["ok": false, "error": err.localizedDescription])
+                        }
+                    }
+                }
+
             case "kernel.dom.captureFullPage":
                 guard requireKernelPerm("kernel.dom", id: id) else { return }
+                let targetTabId = params["tabId"] as? String
                 let fmt = (params["format"] as? String ?? "png").lowercased()
                 Task { @MainActor in
-                    guard let wv = self.tabManager.activeTab?.webView else {
+                    guard let wv = self.resolveTargetWebView(tabId: targetTabId) else {
                         return self.reply(id, ok: true, data: ["ok": false, "error": "No active tab"])
                     }
                     if fmt == "pdf" {
@@ -1252,7 +1669,8 @@ private struct SidebarPluginWebView: UIViewRepresentable {
                 let targetPid = (params["profileId"] as? String) ?? profile.id
                 let domainFilter = (params["domain"] as? String)?.lowercased()
                 Task { @MainActor in
-                    let store = WKWebsiteDataStore.default().httpCookieStore
+                    let targetProfile = self.syncEngine.profiles.first(where: { $0.id == targetPid }) ?? self.profile
+                    let store = ProfileDataStoreRegistry.shared.dataStore(for: targetProfile).httpCookieStore
                     store.getAllCookies { cookies in
                         let filtered = cookies.filter { c in
                             if let d = domainFilter, !d.isEmpty {
@@ -1286,7 +1704,8 @@ private struct SidebarPluginWebView: UIViewRepresentable {
                 let bundle = params["bundle"] as? [String: Any] ?? [:]
                 let rawCookies = bundle["cookies"] as? [[String: Any]] ?? []
                 Task { @MainActor in
-                    let store = WKWebsiteDataStore.default().httpCookieStore
+                    let targetProfile = self.syncEngine.profiles.first(where: { $0.id == targetPid }) ?? self.profile
+                    let store = ProfileDataStoreRegistry.shared.dataStore(for: targetProfile).httpCookieStore
                     var count = 0
                     for c in rawCookies {
                         guard let name = c["name"] as? String,
@@ -1335,10 +1754,11 @@ private struct SidebarPluginWebView: UIViewRepresentable {
                     return reply(id, ok: true, data: ["ok": false, "bytesWritten": 0, "resumed": false, "error": "Invalid URL"])
                 }
                 let fname = (params["filename"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
-                let finalName = (fname?.isEmpty == false ? fname! : (dlUrl.lastPathComponent.isEmpty ? "download.bin" : dlUrl.lastPathComponent))
+                let defaultName = dlUrl.lastPathComponent.isEmpty ? "download.bin" : dlUrl.lastPathComponent
                 let docsDir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
                     ?? FileManager.default.temporaryDirectory
-                let outUrl = docsDir.appendingPathComponent(finalName)
+                let outUrl = resolveTempOrDocsPath(fname?.isEmpty == false ? fname! : defaultName, docsDir: docsDir)
+                let taskId = (params["taskId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
                 let resumeIfExists = (params["resumeIfExists"] as? Bool) ?? true
                 let existingBytes: Int64 = (resumeIfExists && FileManager.default.fileExists(atPath: outUrl.path))
                     ? ((try? FileManager.default.attributesOfItem(atPath: outUrl.path)[.size] as? Int64) ?? 0)
@@ -1350,43 +1770,97 @@ private struct SidebarPluginWebView: UIViewRepresentable {
                 if let hdrs = params["headers"] as? [String: String] {
                     for (k, v) in hdrs { req.setValue(v, forHTTPHeaderField: k) }
                 }
-                URLSession.shared.dataTask(with: req) { data, resp, err in
+                let task = URLSession.shared.dataTask(with: req) { data, resp, err in
+                    if !taskId.isEmpty { self.activeNativeTasks.removeValue(forKey: taskId) }
                     if let err {
                         return self.reply(id, ok: true, data: ["ok": false, "bytesWritten": existingBytes, "resumed": false, "error": err.localizedDescription])
                     }
                     let http = resp as? HTTPURLResponse
                     let body = data ?? Data()
                     do {
+                        let written: Int64
+                        let resumed: Bool
                         if http?.statusCode == 206 && existingBytes > 0 {
                             let handle = try FileHandle(forWritingTo: outUrl)
                             try handle.seekToEnd()
                             try handle.write(contentsOf: body)
                             try handle.close()
-                            self.reply(id, ok: true, data: ["ok": true, "filePath": outUrl.path, "bytesWritten": existingBytes + Int64(body.count), "resumed": true])
+                            written = existingBytes + Int64(body.count)
+                            resumed = true
                         } else {
                             try body.write(to: outUrl, options: .atomic)
-                            self.reply(id, ok: true, data: ["ok": true, "filePath": outUrl.path, "bytesWritten": Int64(body.count), "resumed": false])
+                            written = Int64(body.count)
+                            resumed = false
                         }
+                        if !taskId.isEmpty {
+                            self.emitKernelEvent([
+                                "kind": "stream-progress",
+                                "taskId": taskId,
+                                "percent": 100,
+                                "transferredBytes": written,
+                                "receivedBytes": written,
+                                "totalBytes": written,
+                                "speedBps": 0,
+                            ])
+                        }
+                        self.reply(id, ok: true, data: ["ok": true, "filePath": outUrl.path, "bytesWritten": written, "resumed": resumed])
                     } catch {
                         self.reply(id, ok: true, data: ["ok": false, "bytesWritten": 0, "resumed": false, "error": error.localizedDescription])
                     }
-                }.resume()
+                }
+                if !taskId.isEmpty { activeNativeTasks[taskId] = task }
+                task.resume()
 
             case "kernel.native.muxMedia":
                 guard requireKernelPerm("kernel.native", id: id) else { return }
+                let docsDir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
+                    ?? FileManager.default.temporaryDirectory
                 let rawV = params["videoPath"] as? String ?? (params["videoUrl"] as? String ?? "")
                 let rawA = params["audioPath"] as? String ?? (params["audioUrl"] as? String ?? "")
-                guard let vUrl = URL(string: rawV) ?? Optional(URL(fileURLWithPath: rawV)) else {
+                let resolvedV: URL? = rawV.hasPrefix("@temp/")
+                    ? resolveTempOrDocsPath(rawV, docsDir: docsDir)
+                    : (URL(string: rawV) ?? Optional(URL(fileURLWithPath: rawV)))
+                guard let vUrl = resolvedV else {
                     return reply(id, ok: true, data: ["ok": false, "engine": "avfoundation", "error": "Invalid videoUrl"])
                 }
-                let aUrl: URL? = rawA.isEmpty ? nil : (URL(string: rawA) ?? URL(fileURLWithPath: rawA))
-                let outName = (params["outputFilename"] as? String) ?? URL(fileURLWithPath: (params["outputPath"] as? String) ?? "muxed.mp4").lastPathComponent
+                let aUrl: URL? = rawA.isEmpty ? nil : (rawA.hasPrefix("@temp/") ? resolveTempOrDocsPath(rawA, docsDir: docsDir) : (URL(string: rawA) ?? URL(fileURLWithPath: rawA)))
+                let rawOut = (params["outputFilename"] as? String) ?? (params["outputPath"] as? String) ?? "muxed.mp4"
+                let outName = URL(fileURLWithPath: rawOut.hasPrefix("@temp/") ? resolveTempOrDocsPath(rawOut, docsDir: docsDir).path : rawOut).lastPathComponent
+                let taskId = (params["taskId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                let deleteInputs = (params["deleteInputs"] as? Bool) == true
                 Task {
                     let res = await PluginMediaMuxer.mux(videoUrl: vUrl, audioUrl: aUrl, headers: params["headers"] as? [String: String], outputFilename: outName)
+                    if res.ok && deleteInputs {
+                        let allowedRoots = [self.pluginTempDir.standardizedFileURL.path, docsDir.standardizedFileURL.path]
+                        for candidate in [vUrl, aUrl].compactMap({ $0 }) where candidate.isFileURL {
+                            let stdPath = candidate.standardizedFileURL.path
+                            if allowedRoots.contains(where: { stdPath.hasPrefix($0) }) {
+                                try? FileManager.default.removeItem(at: candidate)
+                            }
+                        }
+                    }
+                    if res.ok && !taskId.isEmpty {
+                        self.emitKernelEvent([
+                            "kind": "mux-progress",
+                            "taskId": taskId,
+                            "percent": 100,
+                            "transferredBytes": 0,
+                        ])
+                    }
                     var out: [String: Any] = ["ok": res.ok, "engine": "avfoundation"]
                     if let fp = res.filePath { out["outputPath"] = fp }
                     if let err = res.error { out["error"] = err }
                     self.reply(id, ok: true, data: out)
+                }
+
+            case "kernel.native.cancelTask":
+                guard requireKernelPerm("kernel.native", id: id) else { return }
+                let taskId = (params["taskId"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                if let task = activeNativeTasks.removeValue(forKey: taskId) {
+                    task.cancel()
+                    reply(id, ok: true, data: true)
+                } else {
+                    reply(id, ok: true, data: false)
                 }
 
             case "kernel.native.sqlite.exec":
@@ -1486,6 +1960,409 @@ private struct SidebarPluginWebView: UIViewRepresentable {
                     self.reply(id, ok: true, data: out)
                 }
 
+            case "files.save":
+                guard hasPerm("files.save") else { return reply(id, ok: false, error: "Permission files.save denied") }
+                let rawName = (params["filename"] as? String ?? "export.txt").trimmingCharacters(in: .whitespacesAndNewlines)
+                let safeName = (rawName as NSString).lastPathComponent.isEmpty ? "export.txt" : (rawName as NSString).lastPathComponent
+                let fileData: Data
+                if let b64 = params["base64"] as? String, let d = Data(base64Encoded: b64) {
+                    fileData = d
+                } else if let text = params["text"] as? String {
+                    fileData = Data(text.utf8)
+                } else {
+                    return reply(id, ok: false, error: "files.save requires text or base64")
+                }
+                let outUrl = FileManager.default.temporaryDirectory.appendingPathComponent(safeName)
+                do {
+                    try fileData.write(to: outUrl, options: .atomic)
+                    Task { @MainActor in
+                        BrowserRootView.presentSystemShareSheet(items: [outUrl])
+                        self.reply(id, ok: true, data: ["ok": true, "filename": safeName])
+                    }
+                } catch {
+                    reply(id, ok: false, error: error.localizedDescription)
+                }
+
+            case "ui.notify":
+                guard hasPerm("toast") || hasPerm("alarms") else { return reply(id, ok: false, error: "Permission toast denied") }
+                let title = (params["title"] as? String) ?? plugin.manifest.name
+                let body = (params["body"] as? String) ?? ""
+                let silent = (params["silent"] as? Bool) ?? false
+                Task { @MainActor in
+                    let res = await PluginNotificationService.shared.notify(pluginId: self.plugin.id, pluginName: self.plugin.manifest.name, title: title, body: body, silent: silent)
+                    self.reply(id, ok: true, data: res)
+                }
+
+            case "bridge.sendToTab":
+                guard hasPerm("bridge") else { return reply(id, ok: false, error: "Permission bridge denied") }
+                let channel = params["channel"] as? String ?? ""
+                let payload = params["payload"]
+                Task { @MainActor in
+                    let targetWv = self.tabManager.activeTab?.webView
+                    PluginBridgeRouter.shared.sendToTab(pluginId: self.plugin.id, profileId: self.profile.id, webView: targetWv, channel: channel, payload: payload) { result in
+                        switch result {
+                        case .success(let val):
+                            self.reply(id, ok: true, data: ["ok": true, "data": Self.sanitizeJSONValue(val ?? NSNull())])
+                        case .failure(let err):
+                            self.reply(id, ok: true, data: ["ok": false, "error": err.localizedDescription])
+                        }
+                    }
+                }
+
+            case "bridge.reply":
+                guard hasPerm("bridge") else { return reply(id, ok: false, error: "Permission bridge denied") }
+                let reqId = params["requestId"] as? String ?? ""
+                let ok = params["ok"] as? Bool ?? true
+                let data = params["data"]
+                let errStr = params["error"] as? String
+                if let cb = pendingBridgeReplies.removeValue(forKey: reqId) {
+                    if ok {
+                        cb(.success(data))
+                    } else {
+                        cb(.failure(NSError(domain: "PrismBridge", code: 4, userInfo: [NSLocalizedDescriptionKey: errStr ?? "Bridge error"])))
+                    }
+                }
+                reply(id, ok: true, data: ["ok": true])
+
+            case "contentScripts.setConfig":
+                guard hasPerm("contentScripts") else { return reply(id, ok: false, error: "Permission contentScripts denied") }
+                let cfg = params["config"] as? [String: Any] ?? [:]
+                Task { @MainActor in
+                    PluginContentScriptEngine.shared.setConfig(profileId: self.profile.id, pluginId: self.plugin.id, config: cfg)
+                    self.tabManager.reapplyUserscriptsToAllTabs()
+                    self.reply(id, ok: true, data: ["ok": true])
+                }
+
+            case "contentScripts.getConfig":
+                guard hasPerm("contentScripts") else { return reply(id, ok: false, error: "Permission contentScripts denied") }
+                Task { @MainActor in
+                    let cfg = PluginContentScriptEngine.shared.getConfig(profileId: self.profile.id, pluginId: self.plugin.id)
+                    self.reply(id, ok: true, data: cfg)
+                }
+
+            case "contentScripts.setGlobalCss":
+                guard hasPerm("contentScripts") else { return reply(id, ok: false, error: "Permission contentScripts denied") }
+                let rawRules = params["rules"] as? [[String: Any]] ?? []
+                let rules = rawRules.compactMap { r -> PrismPluginGlobalCssRuleItem? in
+                    guard let matches = r["matches"] as? [String], let css = r["css"] as? String else { return nil }
+                    return PrismPluginGlobalCssRuleItem(matches: matches, css: css)
+                }
+                Task { @MainActor in
+                    PluginContentScriptEngine.shared.setGlobalCss(profileId: self.profile.id, pluginId: self.plugin.id, rules: rules)
+                    self.tabManager.reapplyUserscriptsToAllTabs()
+                    self.reply(id, ok: true, data: ["ok": true])
+                }
+
+            case "contentScripts.getGlobalCss":
+                guard hasPerm("contentScripts") else { return reply(id, ok: false, error: "Permission contentScripts denied") }
+                Task { @MainActor in
+                    let rules = PluginContentScriptEngine.shared.getGlobalCss(profileId: self.profile.id, pluginId: self.plugin.id)
+                    self.reply(id, ok: true, data: rules.map { ["matches": $0.matches, "css": $0.css] })
+                }
+
+            case "netRules.setRules":
+                guard hasPerm("netRules") else { return reply(id, ok: false, error: "Permission netRules denied") }
+                let rules = params["rules"] as? [[String: Any]] ?? []
+                Task { @MainActor in
+                    let res = await PluginNetRulesEngine.shared.setRules(profileId: self.profile.id, pluginId: self.plugin.id, rules: rules)
+                    self.tabManager.reapplyPluginNetRulesToAllTabs()
+                    self.reply(id, ok: true, data: ["ok": res.ok, "warnings": res.warnings])
+                }
+
+            case "netRules.getRules":
+                guard hasPerm("netRules") else { return reply(id, ok: false, error: "Permission netRules denied") }
+                Task { @MainActor in
+                    let rules = PluginNetRulesEngine.shared.getRules(profileId: self.profile.id, pluginId: self.plugin.id)
+                    self.reply(id, ok: true, data: rules)
+                }
+
+            case "netRules.clearRules":
+                guard hasPerm("netRules") else { return reply(id, ok: false, error: "Permission netRules denied") }
+                Task { @MainActor in
+                    PluginNetRulesEngine.shared.clearRules(profileId: self.profile.id, pluginId: self.plugin.id)
+                    self.tabManager.reapplyPluginNetRulesToAllTabs()
+                    self.reply(id, ok: true, data: ["ok": true])
+                }
+
+            case "tabs.close":
+                guard hasPerm("tabs.manage") else { return reply(id, ok: false, error: "Permission tabs.manage denied") }
+                let tid = params["tabId"] as? String ?? ""
+                Task { @MainActor in
+                    if let uuid = UUID(uuidString: tid), self.tabManager.tabs.contains(where: { $0.id == uuid && $0.profileId == self.profile.id }) {
+                        self.tabManager.closeTab(uuid)
+                        self.reply(id, ok: true, data: ["ok": true])
+                    } else {
+                        self.reply(id, ok: true, data: ["ok": false])
+                    }
+                }
+
+            case "tabs.reload":
+                guard hasPerm("tabs.manage") else { return reply(id, ok: false, error: "Permission tabs.manage denied") }
+                Task { @MainActor in
+                    self.tabManager.activeTab?.webView?.reload()
+                    self.reply(id, ok: true, data: ["ok": true])
+                }
+
+            case "tabs.update":
+                guard hasPerm("tabs.manage") else { return reply(id, ok: false, error: "Permission tabs.manage denied") }
+                let tid = params["tabId"] as? String ?? ""
+                let urlStr = (params["url"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                if let urlStr, !urlStr.lowercased().hasPrefix("http://"), !urlStr.lowercased().hasPrefix("https://") {
+                    return reply(id, ok: false, error: "tabs.update url only permits http:// or https://")
+                }
+                Task { @MainActor in
+                    let target = UUID(uuidString: tid).flatMap { uuid in self.tabManager.tabs.first(where: { $0.id == uuid && $0.profileId == self.profile.id }) } ?? self.tabManager.activeTab
+                    if let target, let urlStr, let u = URL(string: urlStr) {
+                        self.tabManager.load(url: u, in: target)
+                    }
+                    self.reply(id, ok: true, data: ["ok": target != nil])
+                }
+
+            case "bookmarks.list":
+                guard hasPerm("bookmarks") else { return reply(id, ok: false, error: "Permission bookmarks denied") }
+                let parentId = params["parentId"] as? String
+                let list = syncEngine.bookmarks.filter { parentId == nil ? true : $0.parentId == parentId }.map {
+                    ["id": $0.id, "title": $0.title, "url": $0.url ?? "", "type": $0.type ?? "url", "parentId": $0.parentId ?? NSNull()]
+                }
+                reply(id, ok: true, data: list)
+
+            case "bookmarks.search":
+                guard hasPerm("bookmarks") else { return reply(id, ok: false, error: "Permission bookmarks denied") }
+                let q = (params["query"] as? String ?? "").lowercased()
+                let list = syncEngine.bookmarks.filter { q.isEmpty || $0.title.lowercased().contains(q) || ($0.url ?? "").lowercased().contains(q) }.map {
+                    ["id": $0.id, "title": $0.title, "url": $0.url ?? "", "type": $0.type ?? "url"]
+                }
+                reply(id, ok: true, data: list)
+
+            case "bookmarks.create":
+                guard hasPerm("bookmarks") else { return reply(id, ok: false, error: "Permission bookmarks denied") }
+                let title = params["title"] as? String ?? "Untitled"
+                let url = params["url"] as? String
+                let parentId = params["parentId"] as? String
+                let item = BookmarkItem(id: UUID().uuidString, type: url != nil ? "url" : "folder", parentId: parentId, title: title, url: url ?? "", createdAt: Date().timeIntervalSince1970 * 1000)
+                syncEngine.markBookmarkChanged(item)
+                reply(id, ok: true, data: ["id": item.id, "title": item.title, "url": item.url ?? ""])
+
+            case "bookmarks.remove":
+                guard hasPerm("bookmarks") else { return reply(id, ok: false, error: "Permission bookmarks denied") }
+                let bid = params["id"] as? String ?? ""
+                syncEngine.recordDeletedBookmark(bid)
+                reply(id, ok: true, data: ["ok": true])
+
+            case "history.search":
+                guard hasPerm("history") else { return reply(id, ok: false, error: "Permission history denied") }
+                let q = (params["text"] as? String ?? "").lowercased()
+                let maxR = min(1000, max(1, (params["maxResults"] as? Int) ?? 100))
+                let items = Array(syncEngine.history.filter { $0.profileId == profile.id && (q.isEmpty || $0.title.lowercased().contains(q) || $0.url.lowercased().contains(q)) }.prefix(maxR))
+                reply(id, ok: true, data: items.map { ["id": $0.id, "title": $0.title, "url": $0.url, "visitedAt": $0.visitedAt] })
+
+            case "history.deleteUrl":
+                guard hasPerm("history") else { return reply(id, ok: false, error: "Permission history denied") }
+                let targetUrl = params["url"] as? String ?? ""
+                let matches = syncEngine.history.filter { $0.profileId == profile.id && $0.url == targetUrl }
+                for m in matches { syncEngine.recordDeletedHistory(m.id) }
+                reply(id, ok: true, data: ["deleted": matches.count])
+
+            case "net.ws.open":
+                guard hasPerm("net") else { return reply(id, ok: false, error: "Permission net denied") }
+                let wsUrl = params["url"] as? String ?? ""
+                let protos = params["protocols"] as? [String]
+                let headers = params["headers"] as? [String: String]
+                let proxySpec = params["proxy"] as? String
+                Task { @MainActor in
+                    do {
+                        let sid = try self.wsManager.open(urlString: wsUrl, protocols: protos, headers: headers, proxySpec: proxySpec) { ev in
+                            self.emitKernelEvent(ev)
+                        }
+                        self.reply(id, ok: true, data: ["ok": true, "socketId": sid])
+                    } catch {
+                        self.reply(id, ok: false, error: error.localizedDescription)
+                    }
+                }
+
+            case "net.ws.send":
+                guard hasPerm("net") else { return reply(id, ok: false, error: "Permission net denied") }
+                let sid = params["socketId"] as? String ?? ""
+                let text = params["data"] as? String
+                let b64 = params["base64"] as? String
+                let isBin = params["isBinary"] as? Bool ?? false
+                Task { @MainActor in
+                    do {
+                        try await self.wsManager.send(socketId: sid, text: text, base64: b64, isBinary: isBin)
+                        self.reply(id, ok: true, data: ["ok": true])
+                    } catch {
+                        self.reply(id, ok: false, error: error.localizedDescription)
+                    }
+                }
+
+            case "net.ws.close":
+                guard hasPerm("net") else { return reply(id, ok: false, error: "Permission net denied") }
+                let sid = params["socketId"] as? String ?? ""
+                let code = params["code"] as? Int ?? 1000
+                let reason = params["reason"] as? String ?? ""
+                wsManager.close(socketId: sid, code: code, reason: reason)
+                reply(id, ok: true, data: ["ok": true])
+
+            case "kernel.system.ocr":
+                guard requireKernelPerm("kernel.system", id: id) else { return }
+                let b64 = params["base64"] as? String
+                let dUrl = params["dataUrl"] as? String
+                Task {
+                    let res = await PluginOcrEngine.recognize(base64: b64, dataUrl: dUrl)
+                    self.reply(id, ok: true, data: res)
+                }
+
+            case "kernel.fs.authorizeDirectory":
+                guard requireKernelPerm("kernel.fs", id: id) else { return }
+                let alias = params["alias"] as? String
+                let mode = params["mode"] as? String ?? "readwrite"
+                Task { @MainActor in
+                    let res = await PluginFsMountStore.shared.authorizeDirectory(pluginId: self.plugin.id, profileId: self.profile.id, alias: alias, mode: mode)
+                    self.reply(id, ok: true, data: res)
+                }
+
+            case "kernel.fs.listMounts":
+                guard requireKernelPerm("kernel.fs", id: id) else { return }
+                Task { @MainActor in
+                    let list = PluginFsMountStore.shared.listMounts(pluginId: self.plugin.id, profileId: self.profile.id)
+                    self.reply(id, ok: true, data: list)
+                }
+
+            case "kernel.fs.revokeMount":
+                guard requireKernelPerm("kernel.fs", id: id) else { return }
+                let mid = params["mountId"] as? String ?? ""
+                Task { @MainActor in
+                    let ok = PluginFsMountStore.shared.revokeMount(pluginId: self.plugin.id, profileId: self.profile.id, mountId: mid)
+                    self.reply(id, ok: true, data: ["ok": ok])
+                }
+
+            case "kernel.fs.readFile":
+                guard requireKernelPerm("kernel.fs", id: id) else { return }
+                let mid = params["mountId"] as? String ?? ""
+                let rel = params["relPath"] as? String ?? ""
+                Task { @MainActor in
+                    do {
+                        let out = try PluginFsMountStore.shared.withAuthorizedURL(pluginId: self.plugin.id, profileId: self.profile.id, mountId: mid, relPath: rel) { _, target in
+                            let data = try Data(contentsOf: target)
+                            return ["text": String(data: data, encoding: .utf8) ?? "", "base64": data.base64EncodedString(), "size": data.count] as [String: Any]
+                        }
+                        self.reply(id, ok: true, data: out)
+                    } catch {
+                        self.reply(id, ok: false, error: error.localizedDescription)
+                    }
+                }
+
+            case "kernel.fs.writeFile":
+                guard requireKernelPerm("kernel.fs", id: id) else { return }
+                let mid = params["mountId"] as? String ?? ""
+                let rel = params["relPath"] as? String ?? ""
+                let text = params["text"] as? String
+                let b64 = params["base64"] as? String
+                Task { @MainActor in
+                    do {
+                        let bytes = try PluginFsMountStore.shared.withAuthorizedURL(pluginId: self.plugin.id, profileId: self.profile.id, mountId: mid, relPath: rel, requireWrite: true) { _, target in
+                            try FileManager.default.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
+                            let data = b64.flatMap { Data(base64Encoded: $0) } ?? Data((text ?? "").utf8)
+                            try data.write(to: target, options: .atomic)
+                            return data.count
+                        }
+                        self.reply(id, ok: true, data: ["ok": true, "bytesWritten": bytes])
+                    } catch {
+                        self.reply(id, ok: false, error: error.localizedDescription)
+                    }
+                }
+
+            case "kernel.fs.readDir":
+                guard requireKernelPerm("kernel.fs", id: id) else { return }
+                let mid = params["mountId"] as? String ?? ""
+                let rel = params["relPath"] as? String ?? ""
+                Task { @MainActor in
+                    do {
+                        let entries = try PluginFsMountStore.shared.withAuthorizedURL(pluginId: self.plugin.id, profileId: self.profile.id, mountId: mid, relPath: rel) { _, target in
+                            let urls = try FileManager.default.contentsOfDirectory(at: target, includingPropertiesForKeys: [.isDirectoryKey])
+                            return urls.map { u -> [String: Any] in
+                                let isDir = (try? u.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
+                                return ["name": u.lastPathComponent, "isDirectory": isDir, "isFile": !isDir]
+                            }
+                        }
+                        self.reply(id, ok: true, data: entries)
+                    } catch {
+                        self.reply(id, ok: false, error: error.localizedDescription)
+                    }
+                }
+
+            case "bus.listServices":
+                guard hasPerm("bus") else { return reply(id, ok: false, error: "Permission bus denied") }
+                reply(id, ok: true, data: PluginServiceBus.shared.listServices(profileId: profile.id))
+
+            case "bus.registerService":
+                guard hasPerm("bus") else { return reply(id, ok: false, error: "Permission bus denied") }
+                let svc = params["service"] as? String ?? ""
+                let methods = params["methods"] as? [String] ?? []
+                reply(id, ok: true, data: PluginServiceBus.shared.registerService(profileId: profile.id, pluginId: plugin.id, service: svc, methods: methods))
+
+            case "host.crypto.hash":
+                guard hasPerm("host") else { return reply(id, ok: false, error: "Permission host denied") }
+                reply(id, ok: true, data: PluginHostServices.cryptoHash(algorithm: params["algorithm"] as? String ?? "sha256", data: params["data"] as? String ?? ""))
+
+            case "host.crypto.hmac":
+                guard hasPerm("host") else { return reply(id, ok: false, error: "Permission host denied") }
+                reply(id, ok: true, data: PluginHostServices.cryptoHmac(algorithm: params["algorithm"] as? String ?? "sha256", key: params["key"] as? String ?? "", data: params["data"] as? String ?? ""))
+
+            case "host.crypto.randomBytes":
+                guard hasPerm("host") else { return reply(id, ok: false, error: "Permission host denied") }
+                reply(id, ok: true, data: PluginHostServices.cryptoRandomBytes(length: params["length"] as? Int ?? 32))
+
+            case "host.translate":
+                guard hasPerm("host") else { return reply(id, ok: false, error: "Permission host denied") }
+                let tl = params["targetLang"] as? String ?? "zh-CN"
+                let texts: [String] = (params["text"] as? [String]) ?? [params["text"] as? String ?? ""]
+                Task {
+                    let res = await PluginHostServices.translate(texts, targetLang: tl)
+                    self.reply(id, ok: res.ok, data: ["ok": res.ok, "texts": res.texts])
+                }
+
+            case "kernel.vault.setSecret":
+                guard requireKernelPerm("kernel.vault", id: id) else { return }
+                let ok = PluginHardwareVault.shared.setSecret(
+                    profileId: profile.id,
+                    pluginId: plugin.id,
+                    key: params["key"] as? String ?? "",
+                    value: params["value"] as? String ?? "",
+                    requireBiometric: (params["requireBiometric"] as? Bool) == true
+                )
+                reply(id, ok: ok, data: ["ok": ok])
+
+            case "kernel.vault.getSecret":
+                guard requireKernelPerm("kernel.vault", id: id) else { return }
+                let vkey = params["key"] as? String ?? ""
+                let reason = params["reason"] as? String
+                Task {
+                    let res = await PluginHardwareVault.shared.getSecret(profileId: self.profile.id, pluginId: self.plugin.id, key: vkey, reason: reason)
+                    if let err = res.error {
+                        self.reply(id, ok: false, error: err)
+                    } else {
+                        self.reply(id, ok: true, data: ["found": res.found, "value": res.value as Any])
+                    }
+                }
+
+            case "kernel.vault.deleteSecret":
+                guard requireKernelPerm("kernel.vault", id: id) else { return }
+                let deleted = PluginHardwareVault.shared.deleteSecret(profileId: profile.id, pluginId: plugin.id, key: params["key"] as? String ?? "")
+                reply(id, ok: true, data: ["deleted": deleted])
+
+            case "kernel.protocol.register":
+                guard requireKernelPerm("kernel.protocol", id: id) else { return }
+                let pfx = params["prefix"] as? String ?? "assets"
+                let files = params["files"] as? [String: [String: Any]] ?? [:]
+                let baseUrl = PluginVirtualProtocolHandler.shared.register(pluginId: plugin.id, prefix: pfx, files: files)
+                reply(id, ok: true, data: ["ok": true, "prefix": pfx, "baseUrl": baseUrl])
+
+            case "kernel.protocol.unregister":
+                guard requireKernelPerm("kernel.protocol", id: id) else { return }
+                PluginVirtualProtocolHandler.shared.unregister(pluginId: plugin.id, prefix: params["prefix"] as? String)
+                reply(id, ok: true, data: ["removed": true])
+
             default:
                 reply(id, ok: false, error: "Unsupported method on iOS: \(method)")
             }
@@ -1563,7 +2440,9 @@ private struct SidebarPluginWebView: UIViewRepresentable {
             }
 
             let rt = (params["responseType"] as? String ?? "").lowercased()
-            activeSession.dataTask(with: req) { data, response, err in
+            let requestId = (params["requestId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let task = activeSession.dataTask(with: req) { data, response, err in
+                if !requestId.isEmpty { self.activeNetTasks.removeValue(forKey: requestId) }
                 if let err {
                     return self.reply(id, ok: false, error: err.localizedDescription)
                 }
@@ -1593,7 +2472,17 @@ private struct SidebarPluginWebView: UIViewRepresentable {
                     out["responseText"] = String(data: bodyBytes, encoding: .utf8) ?? ""
                 }
                 self.reply(id, ok: true, data: out)
-            }.resume()
+            }
+            if !requestId.isEmpty { activeNetTasks[requestId] = task }
+            task.resume()
         }
+    }
+
+    private static var prismUiLiquidGlassCss: String {
+        PluginPageRuntimeSource.liquidGlassCss
+    }
+
+    private static var prismUiEngineScript: String {
+        "(function () { 'use strict'; if (window.prismUI) return; window.prismUI = (\(PluginPageRuntimeSource.prismUiFactoryScript))({ plugin: window.prismPlugin }); })();"
     }
 }

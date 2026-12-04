@@ -13,8 +13,8 @@ jobs:
   build-ios:
     runs-on: macos-15-intel
     env:
-      APP_VERSION: "1.1.9"
-      BUILD_NUMBER: "1109"
+      APP_VERSION: "1.2.0"
+      BUILD_NUMBER: "1200"
       BUNDLE_ID: "com.zzaoo.prism.mobile"
     steps:
       - name: Checkout repository
@@ -86,7 +86,7 @@ jobs:
                     "size": ${IPA_SIZE},
                     "minOSVersion": "17.0",
                     "downloadURL": "https://prism.zzaoo.com/releases/Prism-${APP_VERSION}.ipa",
-                    "localizedDescription": "v${APP_VERSION}：修复 iOS 端打开扩展插件闪退问题（BrowserTab.id UUID JSON 序列化与 WKScriptMessageHandler 生命周期清理），并进一步加固 SQLite C 字符串解包与代理端口校验。"
+                    "localizedDescription": "v${APP_VERSION}：全新隔离身份编辑器（独立时区/网页语言/代理出口一键对齐/指纹种子重随/Cookie 清理）、纯净模式零注入隐身加固、主菜单 8 项快捷操作（页内查找/分享/去追踪参数/界面语言切换）、底部身份长按快切及 Spec v3.6 插件运行时升级。"
                   }
                 ]
               }
@@ -111,12 +111,11 @@ jobs:
           tag_name: v${{ env.APP_VERSION }}
           name: Prism v${{ env.APP_VERSION }} (Unsigned IPA)
           body: |
-            Prism v${{ env.APP_VERSION }} 无签名原生 `.ipa` 与 AltStore / ESign / OmniSign / Feather 软件源。
-            - 修复：iOS 端打开插件时因 `BrowserTab.id` (`UUID`) 直接传入 `JSONSerialization` 导致 `NSInvalidArgumentException` 闪退的问题；新增 `sanitizeJSONValue` 递归清洗、`dismantleUIView` 消息桥清理及 SQLite C 字符串安全解包。
-            - 新增：PC ⇄ iOS 通用油猴/扩展脚本引擎（`GM_info.prism`、`@prism-platform`、`WKContentWorld` 隔离、`GM_getValue`/`GM_setValue`/`GM_addStyle`/`GM_xmlhttpRequest` 桥接）、`userscripts` 零知识加密云同步与移动端脚本管理面板。
-            - 模块一：液态玻璃底部倒序悬浮 Omnibox（实景渐晕背景、SERP 去重、Safari 反向加粗联想、零点击剪贴板隐私检测）。
-            - 模块二~四：0ms 防闪白网页深色自愈引擎、动态底栏 `contentInset.bottom` 避让、视频接力精确秒数定位、按需音频会话与锁屏控制、分片 POST 并发翻译、原生弹窗与离线错误页、桌面视图切换。
-            - 模块五~六：书签与历史管理面板、密码库 CRUD（滑动删除/新增/复制）、零知识加密 Tombstone 墓碑同步与弹窗切换时序修复。
+            Prism v${APP_VERSION} 无签名原生 `.ipa` 与 AltStore / ESign / OmniSign / Feather 软件源。
+            - 新增：全新隔离身份编辑器（支持编辑/删除身份、8 色标识、36 预设 + IANA 全库时区搜索、21 种网页语言预设、按代理出口 IP 一键自动对齐时区/语言/地理定位、指纹种子重随与 Cookie 域名查看/清理）。
+            - 加固：纯净模式零注入、闭包 Symbol 零全局挂载、Google 登录与 Gemini/AI Studio 自动豁免。
+            - 打磨：主菜单 8 项快捷操作（页内查找、分享、复制网址、清缓存）、自动去除链接追踪参数、界面语言切换、自动云同步频率与底部身份圆点长按快切。
+            - 升级：Spec v3.2~v3.6 插件运行时与安全增强。
             - 无受限权限（No restricted entitlements），完整实心 AppIcon，个人证书 / 自签工具直接安装。
             - 官方自签源 URL：`https://prism.zzaoo.com/ios/repo.json`
           files: |

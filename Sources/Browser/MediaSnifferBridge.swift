@@ -8,8 +8,9 @@ import WebKit
 enum MediaSnifferScripts {
     static let injectScriptSource = """
     (function() {
-      if (window.__prismBridgeInstalled) return;
-      window.__prismBridgeInstalled = true;
+      const __installedDocs = new WeakSet();
+      if (__installedDocs.has(document)) return;
+      __installedDocs.add(document);
 
       const post = (type, payload) => {
         try {
@@ -17,8 +18,7 @@ enum MediaSnifferScripts {
         } catch (e) {}
       };
 
-      // Gate verbose Console & Network DevTools IPC behind explicit activation so browsing stays 120Hz crisp
-      window.__prismDevToolsEnabled = Boolean(window.__prismDevToolsEnabled);
+      let __devToolsEnabled = false;
 
       const mediaExtRegex = /\\.(mp4|m3u8|webm|mov|m4v|mp3|m4a)(\\?|#|$)/i;
       const reportedMedia = new Set();
@@ -38,7 +38,7 @@ enum MediaSnifferScripts {
       ['log', 'warn', 'error', 'info'].forEach((lvl) => {
         const orig = console[lvl];
         console[lvl] = function(...args) {
-          if (window.__prismDevToolsEnabled) {
+          if (__devToolsEnabled) {
             try {
               const msg = args.map((a) => {
                 if (typeof a === 'string') return a;
