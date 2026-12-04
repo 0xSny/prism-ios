@@ -24,6 +24,7 @@ protocol PrismTopColorHost: AnyObject {
 @MainActor
 final class BrowserTab: ObservableObject, Identifiable {
     let id: UUID
+    let isPrivate: Bool
     @Published var profileId: String
     @Published var title: String = "新标签页"
     @Published var urlString: String = ""
@@ -44,6 +45,7 @@ final class BrowserTab: ObservableObject, Identifiable {
     @Published var showAutofillBar: Bool = false
     @Published var pendingPasswordSave: (origin: String, username: String, password: String)?
     @Published var blockedAppJumpURL: URL?
+    @Published var loadError: TabLoadError?
     @Published var snapshot: UIImage?
 
     var videoSeconds: Double = 0
@@ -54,6 +56,8 @@ final class BrowserTab: ObservableObject, Identifiable {
     var webView: WKWebView?
     var topBackdropColor: UIColor?
     var pendingSeekSeconds: Double? = nil
+    var lastScriptSignature: String = ""
+    var lastTranslatedTargetLang: String? = nil
     var lastUserInteractionAt: TimeInterval = 0
     var lastActiveAt: TimeInterval = Date().timeIntervalSince1970
     var themeColorObservation: NSKeyValueObservation?
@@ -72,8 +76,9 @@ final class BrowserTab: ObservableObject, Identifiable {
         lastUserInteractionAt = Date().timeIntervalSince1970
     }
 
-    init(id: UUID = UUID(), profileId: String, initialURL: URL? = nil) {
+    init(id: UUID = UUID(), profileId: String, initialURL: URL? = nil, isPrivate: Bool = false) {
         self.id = id
+        self.isPrivate = isPrivate
         self.profileId = profileId
         if let url = initialURL {
             self.isNewTab = false
@@ -233,9 +238,52 @@ final class TabManager: NSObject, ObservableObject, WKNavigationDelegate, WKUIDe
             }
         }
     }
+    @Published var autoTranslateEnglish: Bool = false {
+        didSet {
+            UserDefaults.standard.set(autoTranslateEnglish, forKey: "prism.autoTranslateEnglish")
+            if !isApplyingRemoteSettings {
+                syncEngine?.notifyScopeDirty("settings")
+            }
+        }
+    }
+    @Published var translationTargetLang: String = "zh-CN" {
+        didSet {
+            UserDefaults.standard.set(translationTargetLang, forKey: "prism.translationTargetLang")
+        }
+    }
     @Published var downloads: [DownloadRecord] = []
     @Published var activeTabMenuCommands: [UserscriptMenuCommand] = []
     private var menuCommandsByTabId: [String: [UserscriptMenuCommand]] = [:]
+    private var autoTranslateDismissedHosts = Set<String>()
+    private var warmUpWebView: WKWebView?
+    private var didWarmUpWebProcess = false
+    private var cachedDarkStartScript: (sig: String, script: WKUserScript)?
+
+    private static let cachedShieldOnScript = WKUserScript(
+        source: AppJumpShield.antiHijackScriptSource(enabled: true),
+        injectionTime: .atDocumentStart,
+        forMainFrameOnly: false
+    )
+    private static let cachedShieldOffScript = WKUserScript(
+        source: AppJumpShield.antiHijackScriptSource(enabled: false),
+        injectionTime: .atDocumentStart,
+        forMainFrameOnly: false
+    )
+    private static let cachedMediaSnifferScript = WKUserScript(
+        source: MediaSnifferScripts.injectScriptSource,
+        injectionTime: .atDocumentStart,
+        forMainFrameOnly: false
+    )
+    private static let cachedImeHealerScript = WKUserScript(
+        source: MediaSnifferScripts.imeCodeMirrorHealerSource,
+        injectionTime: .atDocumentEnd,
+        forMainFrameOnly: false
+    )
+    private static let cachedDarkEndScript = WKUserScript(
+        source: WebDarkModeScripts.documentEndSource(),
+        injectionTime: .atDocumentEnd,
+        forMainFrameOnly: true
+    )
 
     weak var syncEngine: SyncEngine?
     weak var handoffService: HandoffService?
@@ -264,7 +312,7 @@ final class TabManager: NSObject, ObservableObject, WKNavigationDelegate, WKUIDe
 
     override init() {
         super.init()
-        URLCache.shared = URLCache(memoryCapacity: 32 * 1024 * 1024, diskCapacity: 160 * 1024 * 1024)
+        URLCache.shared = URLCache(memoryCapacity: 64 * 1024 * 1024, diskCapacity: 256 * 1024 * 1024)
         isApplyingRemoteSettings = true
         defer { isApplyingRemoteSettings = false }
         if let rawEngine = UserDefaults.standard.string(forKey: "prism.searchEngine"),
@@ -295,6 +343,12 @@ final class TabManager: NSObject, ObservableObject, WKNavigationDelegate, WKUIDe
             self.stripTrackingParams = UserDefaults.standard.bool(forKey: "prism.stripTrackingParams")
         } else {
             UserDefaults.standard.set(true, forKey: "prism.stripTrackingParams")
+        }
+        if UserDefaults.standard.object(forKey: "prism.autoTranslateEnglish") != nil {
+            self.autoTranslateEnglish = UserDefaults.standard.bool(forKey: "prism.autoTranslateEnglish")
+        }
+        if let savedTargetLang = UserDefaults.standard.string(forKey: "prism.translationTargetLang"), !savedTargetLang.isEmpty {
+            self.translationTargetLang = savedTargetLang
         }
         if UserDefaults.standard.object(forKey: "prism.webDarkModeFollowTheme") != nil {
             self.webDarkModeFollowTheme = UserDefaults.standard.bool(forKey: "prism.webDarkModeFollowTheme")
@@ -516,7 +570,7 @@ final class TabManager: NSObject, ObservableObject, WKNavigationDelegate, WKUIDe
     func saveSessionImmediately() {
         sessionSaveTask?.cancel()
         sessionSaveTask = nil
-        let items = tabs.map { tab in
+        let items = tabs.filter { !$0.isPrivate }.map { tab in
             PersistedTabItem(
                 id: tab.id,
                 profileId: tab.profileId,
@@ -525,7 +579,7 @@ final class TabManager: NSObject, ObservableObject, WKNavigationDelegate, WKUIDe
                 isNewTab: tab.isNewTab
             )
         }
-        let state = PersistedSessionState(tabs: items, activeTabId: activeTabId)
+        let state = PersistedSessionState(tabs: items, activeTabId: activeTab?.isPrivate == true ? items.first?.id : activeTabId)
         let targetURL = sessionFileURL
         if let data = try? JSONEncoder().encode(state) {
             Task.detached(priority: .utility) {
@@ -535,7 +589,7 @@ final class TabManager: NSObject, ObservableObject, WKNavigationDelegate, WKUIDe
     }
 
     private func recordClosedTabIfEligible(_ tab: BrowserTab) {
-        guard !tab.isNewTab, !tab.urlString.isEmpty else { return }
+        guard !tab.isPrivate, !tab.isNewTab, !tab.urlString.isEmpty else { return }
         let entry = PersistedTabItem(
             id: tab.id,
             profileId: tab.profileId,
@@ -560,13 +614,35 @@ final class TabManager: NSObject, ObservableObject, WKNavigationDelegate, WKUIDe
         }
     }
 
+    var normalTabs: [BrowserTab] {
+        tabs.filter { !$0.isPrivate }
+    }
+
+    var privateTabs: [BrowserTab] {
+        tabs.filter { $0.isPrivate }
+    }
+
+    func warmUpWebProcessIfNeeded() {
+        guard !didWarmUpWebProcess else { return }
+        didWarmUpWebProcess = true
+        guard tabs.allSatisfy({ $0.webView == nil }) else { return }
+        let cfg = WKWebViewConfiguration()
+        cfg.websiteDataStore = WKWebsiteDataStore.default()
+        let wv = WKWebView(frame: .zero, configuration: cfg)
+        wv.loadHTMLString("<!doctype html><html></html>", baseURL: nil)
+        warmUpWebView = wv
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
+            self?.warmUpWebView = nil
+        }
+    }
+
     @discardableResult
-    func createTab(url: URL? = nil, profileId: String? = nil, activate: Bool = true, seekSeconds: Double? = nil) -> BrowserTab {
+    func createTab(url: URL? = nil, profileId: String? = nil, isPrivate: Bool = false, activate: Bool = true, seekSeconds: Double? = nil) -> BrowserTab {
         if activate {
             captureActiveSnapshot()
         }
         let pid = profileId ?? activeProfile.id
-        let tab = BrowserTab(profileId: pid, initialURL: url)
+        let tab = BrowserTab(profileId: pid, initialURL: url, isPrivate: isPrivate)
         tabs.append(tab)
         if activate {
             skipAutoLazyLoadTabId = tab.id
@@ -582,11 +658,15 @@ final class TabManager: NSObject, ObservableObject, WKNavigationDelegate, WKUIDe
 
     func closeTab(_ id: UUID) {
         guard let idx = tabs.firstIndex(where: { $0.id == id }) else { return }
+        let wasPrivate = tabs[idx].isPrivate
         recordClosedTabIfEligible(tabs[idx])
         tabs[idx].teardown()
         tabs.remove(at: idx)
+        if wasPrivate && !tabs.contains(where: { $0.isPrivate }) {
+            Task { await ProfileDataStoreRegistry.shared.resetPrivateDataStore() }
+        }
         if tabs.isEmpty {
-            createTab(url: nil, activate: true)
+            createTab(url: nil, isPrivate: wasPrivate, activate: true)
             return
         }
         if activeTabId == id {
@@ -596,12 +676,32 @@ final class TabManager: NSObject, ObservableObject, WKNavigationDelegate, WKUIDe
         scheduleSessionSave()
     }
 
+    func closeAllPrivateTabs() {
+        for tab in tabs where tab.isPrivate {
+            tab.teardown()
+        }
+        tabs.removeAll { $0.isPrivate }
+        Task { await ProfileDataStoreRegistry.shared.resetPrivateDataStore() }
+        if tabs.isEmpty {
+            createTab(url: nil, isPrivate: false, activate: true)
+            return
+        }
+        if activeTab == nil {
+            activeTabId = tabs.first?.id
+        }
+        scheduleSessionSave()
+    }
+
     func closeOtherTabs(keeping keepId: UUID) {
+        let hadPrivate = tabs.contains(where: { $0.isPrivate })
         for tab in tabs where tab.id != keepId {
             recordClosedTabIfEligible(tab)
             tab.teardown()
         }
         tabs.removeAll { $0.id != keepId }
+        if hadPrivate && !tabs.contains(where: { $0.isPrivate }) {
+            Task { await ProfileDataStoreRegistry.shared.resetPrivateDataStore() }
+        }
         if tabs.isEmpty {
             createTab(url: nil, activate: true)
             return
@@ -611,11 +711,15 @@ final class TabManager: NSObject, ObservableObject, WKNavigationDelegate, WKUIDe
     }
 
     func closeAllTabs() {
+        let hadPrivate = tabs.contains(where: { $0.isPrivate })
         for tab in tabs {
             recordClosedTabIfEligible(tab)
             tab.teardown()
         }
         tabs.removeAll()
+        if hadPrivate {
+            Task { await ProfileDataStoreRegistry.shared.resetPrivateDataStore() }
+        }
         createTab(url: nil, activate: true)
     }
 
@@ -733,6 +837,11 @@ final class TabManager: NSObject, ObservableObject, WKNavigationDelegate, WKUIDe
         if let enterTopHit = remote.omniboxEnterTopHitEnabled, omniboxEnterTopHitEnabled != enterTopHit {
             isApplyingRemoteSettings = true
             omniboxEnterTopHitEnabled = enterTopHit
+            isApplyingRemoteSettings = false
+        }
+        if let autoTrans = remote.alwaysAutoTranslateEnglish, autoTranslateEnglish != autoTrans {
+            isApplyingRemoteSettings = true
+            autoTranslateEnglish = autoTrans
             isApplyingRemoteSettings = false
         }
     }
@@ -886,7 +995,10 @@ final class TabManager: NSObject, ObservableObject, WKNavigationDelegate, WKUIDe
 
     func makeNavigationRequest(for url: URL, profile: BrowserProfile) -> URLRequest {
         let cleaned = cleanTrackingParamsIfEnabled(url)
-        var req = URLRequest(url: cleaned)
+        var req = URLRequest(url: cleaned, cachePolicy: .useProtocolCachePolicy, timeoutInterval: 30)
+        req.allowsExpensiveNetworkAccess = true
+        req.allowsConstrainedNetworkAccess = true
+        req.networkServiceType = .responsiveData
         if ProfileDataStoreRegistry.shared.effectiveSpoofingEnabled(for: profile),
            !ProfileFingerprintBypass.isBypassURL(cleaned),
            let lang = ProfileDataStoreRegistry.shared.effectiveLanguage(for: profile) {
@@ -907,6 +1019,8 @@ final class TabManager: NSObject, ObservableObject, WKNavigationDelegate, WKUIDe
         tab.isNewTab = false
         tab.urlString = effectiveURL.absoluteString
         tab.isTranslated = false
+        tab.lastTranslatedTargetLang = nil
+        tab.loadError = nil
         tab.topBackdropColor = nil
         tab.matchedPasswords = []
         tab.showAutofillBar = false
@@ -922,7 +1036,7 @@ final class TabManager: NSObject, ObservableObject, WKNavigationDelegate, WKUIDe
         }
         let profile = (syncEngine?.profiles ?? [.defaultProfile]).first(where: { $0.id == tab.profileId }) ?? .defaultProfile
         let config = WKWebViewConfiguration()
-        config.websiteDataStore = ProfileDataStoreRegistry.shared.dataStore(for: profile)
+        config.websiteDataStore = ProfileDataStoreRegistry.shared.dataStore(for: profile, isPrivate: tab.isPrivate)
         config.allowsInlineMediaPlayback = true
         config.allowsPictureInPictureMediaPlayback = true
         config.mediaTypesRequiringUserActionForPlayback = []
@@ -1020,49 +1134,80 @@ final class TabManager: NSObject, ObservableObject, WKNavigationDelegate, WKUIDe
         return webView
     }
 
-    private func configureUserScripts(on ucc: WKUserContentController, profile: BrowserProfile, initialURL: URL?) {
-        ucc.removeAllUserScripts()
+    private func configureUserScripts(on ucc: WKUserContentController, profile: BrowserProfile, initialURL: URL?, force: Bool = true) {
         let shieldEnabled = blockRogueAppJumps && profile.fingerprint.blockTrackers && !isHostAppJumpWhitelisted(initialURL)
-        let shieldSource = AppJumpShield.antiHijackScriptSource(enabled: shieldEnabled)
-        ucc.addUserScript(WKUserScript(source: shieldSource, injectionTime: .atDocumentStart, forMainFrameOnly: false))
-        ucc.addUserScript(WKUserScript(source: MediaSnifferScripts.injectScriptSource, injectionTime: .atDocumentStart, forMainFrameOnly: false))
-        ucc.addUserScript(WKUserScript(source: MediaSnifferScripts.imeCodeMirrorHealerSource, injectionTime: .atDocumentStart, forMainFrameOnly: false))
+        let fpScript = ProfileDataStoreRegistry.shared.fingerprintUserScript(for: profile)
+        let darkSig = "\(appTheme.rawValue)|\(webDarkModeFollowTheme ? 1 : 0)|\(webDarkModeWhitelistHosts.sorted().joined(separator: ","))"
+        let allUserscripts = syncEngine?.userscripts ?? []
+        let allPlugins = syncEngine?.sidebarPlugins ?? []
+        let scriptSig = [
+            shieldEnabled ? "1" : "0",
+            devToolsActive ? "1" : "0",
+            fpScript != nil ? "fp1" : "fp0",
+            profile.id,
+            darkSig,
+            String(allUserscripts.count),
+            String(allPlugins.count),
+        ].joined(separator: "#")
+
+        if !force, let ownerTab = tabs.first(where: { $0.webView?.configuration.userContentController === ucc }),
+           ownerTab.lastScriptSignature == scriptSig {
+            return
+        }
+        if let ownerTab = tabs.first(where: { $0.webView?.configuration.userContentController === ucc }) {
+            ownerTab.lastScriptSignature = scriptSig
+        }
+
+        ucc.removeAllUserScripts()
+        ucc.addUserScript(shieldEnabled ? Self.cachedShieldOnScript : Self.cachedShieldOffScript)
+        ucc.addUserScript(Self.cachedMediaSnifferScript)
+        ucc.addUserScript(Self.cachedImeHealerScript)
         if devToolsActive {
             ucc.addUserScript(WKUserScript(source: "window.__prismDevToolsEnabled = true;", injectionTime: .atDocumentStart, forMainFrameOnly: false))
         }
-        if let fpScript = ProfileDataStoreRegistry.shared.fingerprintUserScript(for: profile) {
+        if let fpScript {
             ucc.addUserScript(fpScript)
         }
-        let startScript = WebDarkModeScripts.documentStartSource(
-            themeMode: appTheme.rawValue,
-            followThemeDark: webDarkModeFollowTheme,
-            whitelistHosts: webDarkModeWhitelistHosts
-        )
-        let endScript = WebDarkModeScripts.documentEndSource()
-        ucc.addUserScript(WKUserScript(source: startScript, injectionTime: .atDocumentStart, forMainFrameOnly: true))
-        ucc.addUserScript(WKUserScript(source: endScript, injectionTime: .atDocumentEnd, forMainFrameOnly: true))
-        let userscripts = UserscriptRuntime.shared.buildWKUserScripts(
-            scripts: syncEngine?.userscripts ?? [],
-            profileId: profile.id,
-            urlString: initialURL?.absoluteString ?? ""
-        )
-        for us in userscripts {
-            ucc.addUserScript(us)
+        let startScriptObj: WKUserScript
+        if let cachedDark = cachedDarkStartScript, cachedDark.sig == darkSig {
+            startScriptObj = cachedDark.script
+        } else {
+            let startScript = WebDarkModeScripts.documentStartSource(
+                themeMode: appTheme.rawValue,
+                followThemeDark: webDarkModeFollowTheme,
+                whitelistHosts: webDarkModeWhitelistHosts
+            )
+            startScriptObj = WKUserScript(source: startScript, injectionTime: .atDocumentStart, forMainFrameOnly: true)
+            cachedDarkStartScript = (sig: darkSig, script: startScriptObj)
         }
-        var registeredWorlds = Set<String>()
-        for plugin in (syncEngine?.sidebarPlugins ?? []) where plugin.enabled {
-            if plugin.disabledProfileIds?.contains(profile.id) == true { continue }
-            guard registeredWorlds.insert(plugin.id).inserted else { continue }
-            let world = PluginPageRuntimeSource.contentScriptWorld(for: plugin.id)
-            ucc.removeScriptMessageHandler(forName: "prismPluginPageBridge", contentWorld: world)
-            ucc.addScriptMessageHandler(WeakPluginBridgeReplyHandler(self), contentWorld: world, name: "prismPluginPageBridge")
+        ucc.addUserScript(startScriptObj)
+        ucc.addUserScript(Self.cachedDarkEndScript)
+        if !allUserscripts.isEmpty {
+            let userscripts = UserscriptRuntime.shared.buildWKUserScripts(
+                scripts: allUserscripts,
+                profileId: profile.id,
+                urlString: initialURL?.absoluteString ?? ""
+            )
+            for us in userscripts {
+                ucc.addUserScript(us)
+            }
         }
-        let pluginScripts = PluginContentScriptEngine.shared.buildWKUserScripts(
-            plugins: syncEngine?.sidebarPlugins ?? [],
-            profileId: profile.id
-        )
-        for ps in pluginScripts {
-            ucc.addUserScript(ps)
+        if !allPlugins.isEmpty {
+            var registeredWorlds = Set<String>()
+            for plugin in allPlugins where plugin.enabled {
+                if plugin.disabledProfileIds?.contains(profile.id) == true { continue }
+                guard registeredWorlds.insert(plugin.id).inserted else { continue }
+                let world = PluginPageRuntimeSource.contentScriptWorld(for: plugin.id)
+                ucc.removeScriptMessageHandler(forName: "prismPluginPageBridge", contentWorld: world)
+                ucc.addScriptMessageHandler(WeakPluginBridgeReplyHandler(self), contentWorld: world, name: "prismPluginPageBridge")
+            }
+            let pluginScripts = PluginContentScriptEngine.shared.buildWKUserScripts(
+                plugins: allPlugins,
+                profileId: profile.id
+            )
+            for ps in pluginScripts {
+                ucc.addUserScript(ps)
+            }
         }
     }
 
@@ -1272,39 +1417,74 @@ final class TabManager: NSObject, ObservableObject, WKNavigationDelegate, WKUIDe
         webView.reload()
     }
 
-    func togglePageTranslation() {
+    func togglePageTranslation(isAuto: Bool = false) {
         guard let tab = activeTab, let webView = tab.webView else { return }
-        if tab.isTranslated {
-            webView.evaluateJavaScript(TranslatorService.toggleOriginalJS()) { _, _ in
-                Task { @MainActor in tab.isTranslated = false }
+        let targetLang = translationTargetLang
+        let currentHost = normalizedHTTPHost(from: webView.url ?? URL(string: tab.urlString))
+
+        if tab.isTranslated && !isAuto {
+            webView.evaluateJavaScript(TranslatorService.toggleOriginalJS()) { [weak self, weak tab] _, _ in
+                Task { @MainActor in
+                    tab?.isTranslated = false
+                    if let currentHost {
+                        self?.autoTranslateDismissedHosts.insert(currentHost)
+                    }
+                }
             }
             return
         }
-        showToast(L10n.t("正在翻译网页...", "Translating page..."))
+
+        if let prevLang = tab.lastTranslatedTargetLang, prevLang != targetLang {
+            webView.evaluateJavaScript(TranslatorService.resetTranslationCacheJS) { [weak self] _, _ in
+                Task { @MainActor in
+                    tab.lastTranslatedTargetLang = nil
+                    tab.isTranslated = false
+                    self?.performPageTranslation(in: tab, webView: webView, targetLang: targetLang, isAuto: isAuto)
+                }
+            }
+            return
+        }
+
+        performPageTranslation(in: tab, webView: webView, targetLang: targetLang, isAuto: isAuto)
+    }
+
+    private func performPageTranslation(in tab: BrowserTab, webView: WKWebView, targetLang: String, isAuto: Bool) {
+        if !isAuto {
+            showToast(L10n.t("正在翻译网页...", "Translating page..."))
+        }
         webView.evaluateJavaScript(TranslatorService.collectNodesJS) { [weak self, weak tab, weak webView] result, _ in
             guard let self, let tab, let webView else { return }
             guard let dict = result as? [String: Any] else {
-                Task { @MainActor in
-                    self.showToast(L10n.t("未检测到可翻译正文", "No translatable text found"))
+                if !isAuto {
+                    Task { @MainActor in
+                        self.showToast(L10n.t("未检测到可翻译正文", "No translatable text found"))
+                    }
                 }
                 return
             }
             if (dict["toggleOn"] as? Bool) == true {
-                Task { @MainActor in tab.isTranslated = true }
+                Task { @MainActor in
+                    tab.isTranslated = true
+                    tab.lastTranslatedTargetLang = targetLang
+                }
                 return
             }
             guard let texts = dict["texts"] as? [String], !texts.isEmpty else {
-                Task { @MainActor in
-                    self.showToast(L10n.t("未检测到可翻译正文", "No translatable text found"))
+                if !isAuto {
+                    Task { @MainActor in
+                        self.showToast(L10n.t("未检测到可翻译正文", "No translatable text found"))
+                    }
                 }
                 return
             }
             Task {
-                let (translated, ok) = await TranslatorService.translateBatch(texts)
+                let (translated, ok) = await TranslatorService.translateBatch(texts, targetLang: targetLang)
                 guard ok else {
-                    await MainActor.run {
-                        tab.isTranslated = false
-                        self.showToast(L10n.t("翻译请求失败，请检查网络后重试", "Translation failed, please try again"))
+                    if !isAuto {
+                        await MainActor.run {
+                            tab.isTranslated = false
+                            self.showToast(L10n.t("翻译请求失败，请检查网络后重试", "Translation failed, please try again"))
+                        }
                     }
                     return
                 }
@@ -1314,7 +1494,11 @@ final class TabManager: NSObject, ObservableObject, WKNavigationDelegate, WKUIDe
                         Task { @MainActor in
                             if err == nil {
                                 tab.isTranslated = true
-                            } else {
+                                tab.lastTranslatedTargetLang = targetLang
+                                if isAuto {
+                                    self.showToast(L10n.t("已自动翻译为 \(targetLang)", "Auto-translated to \(targetLang)"))
+                                }
+                            } else if !isAuto {
                                 tab.isTranslated = false
                                 self.showToast(L10n.t("应用译文失败", "Failed to apply translations"))
                             }
@@ -1784,7 +1968,8 @@ final class TabManager: NSObject, ObservableObject, WKNavigationDelegate, WKUIDe
             return nil
         }
         if isNewWin {
-            createTab(url: url, profileId: tabs.first(where: { $0.webView === webView })?.profileId, activate: true)
+            let sourceTab = tabs.first(where: { $0.webView === webView })
+            createTab(url: url, profileId: sourceTab?.profileId, isPrivate: sourceTab?.isPrivate ?? false, activate: true)
         } else {
             webView.load(URLRequest(url: url))
         }
@@ -1881,6 +2066,7 @@ final class TabManager: NSObject, ObservableObject, WKNavigationDelegate, WKUIDe
     func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
         if let tab = tabs.first(where: { $0.webView === webView }) {
             tab.topBackdropColor = nil
+            tab.loadError = nil
             menuCommandsByTabId.removeValue(forKey: tab.id.uuidString)
             if tab.id == activeTabId { activeTabMenuCommands = [] }
         }
@@ -1891,6 +2077,7 @@ final class TabManager: NSObject, ObservableObject, WKNavigationDelegate, WKUIDe
     func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
         if let tab = tabs.first(where: { $0.webView === webView }) {
             tab.topBackdropColor = nil
+            tab.loadError = nil
         }
         applyWebDarkAppearance(to: webView, url: webView.url)
         let enabled = effectiveWebDarkEnabled(for: webView.url)
@@ -1919,7 +2106,8 @@ final class TabManager: NSObject, ObservableObject, WKNavigationDelegate, WKUIDe
         guard let tab = tabs.first(where: { $0.webView === webView }),
               let urlStr = webView.url?.absoluteString,
               !urlStr.isEmpty else { return }
-        if let syncEngine {
+        tab.loadError = nil
+        if !tab.isPrivate, let syncEngine {
             let item = HistoryItem(
                 id: UUID().uuidString,
                 url: urlStr,
@@ -1928,6 +2116,38 @@ final class TabManager: NSObject, ObservableObject, WKNavigationDelegate, WKUIDe
                 visitedAt: Date().timeIntervalSince1970 * 1000
             )
             syncEngine.recordHistoryVisit(item)
+        }
+        scheduleAutoTranslateIfNeeded(for: tab, webView: webView)
+    }
+
+    private func scheduleAutoTranslateIfNeeded(for tab: BrowserTab, webView: WKWebView) {
+        guard autoTranslateEnglish,
+              !tab.isNewTab,
+              !tab.isTranslated,
+              !translationTargetLang.lowercased().hasPrefix("en"),
+              let url = webView.url ?? URL(string: tab.urlString),
+              let host = normalizedHTTPHost(from: url),
+              !autoTranslateDismissedHosts.contains(host) else {
+            return
+        }
+        let capturedURL = url.absoluteString
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.28) { [weak self, weak tab, weak webView] in
+            guard let self, let tab, let webView,
+                  self.autoTranslateEnglish,
+                  !tab.isTranslated,
+                  (webView.url?.absoluteString ?? tab.urlString) == capturedURL else {
+                return
+            }
+            webView.evaluateJavaScript(TranslatorService.detectPageLanguageJS) { [weak self, weak tab, weak webView] res, _ in
+                guard let dict = res as? [String: Any],
+                      (dict["isLikelyEnglish"] as? Bool) == true else { return }
+                Task { @MainActor in
+                    guard let self, let tab, let webView,
+                          self.activeTabId == tab.id,
+                          !tab.isTranslated else { return }
+                    self.performPageTranslation(in: tab, webView: webView, targetLang: self.translationTargetLang, isAuto: true)
+                }
+            }
         }
     }
 
@@ -1950,65 +2170,80 @@ final class TabManager: NSObject, ObservableObject, WKNavigationDelegate, WKUIDe
         }
         let tab = tabs.first(where: { $0.webView === webView })
         let fallbackURLString = failingURL?.absoluteString ?? tab?.urlString ?? ""
-        let escapedURL = htmlEscaped(fallbackURLString)
-        let escapedReason = htmlEscaped(error.localizedDescription)
-        let jsTargetJSON: String = {
-            if let data = try? JSONEncoder().encode(fallbackURLString),
-               let s = String(data: data, encoding: .utf8) {
-                return s
-            }
-            return "\"\""
-        }()
-        let isDark = isEffectiveAppDark
-        let bgHex = isDark ? "#191A1C" : "#F5F6F8"
-        let cardHex = isDark ? "#232529" : "#FFFFFF"
-        let fgHex = isDark ? "#EAECEE" : "#1D1F23"
-        let mutedHex = isDark ? "#9CA3AF" : "#6B7280"
-        let accentHex = "#4B7BFF"
-        let titleText = htmlEscaped(L10n.t("无法打开此网页", "Cannot Open Page"))
-        let reloadText = htmlEscaped(L10n.t("重新加载", "Reload"))
-        let html = """
-        <!doctype html>
-        <html>
-        <head>
-        <meta charset="utf-8">
-        <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-        <title>\(titleText)</title>
-        <style>
-          :root { color-scheme: \(isDark ? "dark" : "light"); }
-          html, body { margin: 0; padding: 0; background: \(bgHex); color: \(fgHex); font-family: -apple-system, BlinkMacSystemFont, sans-serif; height: 100%; }
-          .wrap { min-height: 100%; display: flex; align-items: center; justify-content: center; padding: 24px; box-sizing: border-box; }
-          .card { width: 100%; max-width: 420px; background: \(cardHex); border-radius: 22px; padding: 26px 22px; box-shadow: 0 14px 36px rgba(0,0,0,\(isDark ? "0.35" : "0.08")); text-align: center; }
-          .icon { width: 48px; height: 48px; margin: 0 auto 14px; border-radius: 14px; background: rgba(75,123,255,0.14); color: \(accentHex); display: flex; align-items: center; justify-content: center; font-size: 24px; font-weight: 700; }
-          h1 { font-size: 19px; margin: 0 0 8px; font-weight: 650; }
-          .url { font-size: 12px; color: \(mutedHex); word-break: break-all; margin: 0 0 10px; }
-          .reason { font-size: 13px; color: \(mutedHex); line-height: 1.5; margin: 0 0 20px; }
-          button { width: 100%; border: 0; border-radius: 14px; padding: 13px 18px; font-size: 15px; font-weight: 600; background: \(accentHex); color: #fff; cursor: pointer; }
-        </style>
-        </head>
-        <body>
-          <div class="wrap">
-            <div class="card">
-              <div class="icon">!</div>
-              <h1>\(titleText)</h1>
-              <p class="url">\(escapedURL)</p>
-              <p class="reason">\(escapedReason)</p>
-              <button type="button" onclick="var u=\(jsTargetJSON); if(u){location.href=u;}else{location.reload();}">\(reloadText)</button>
-            </div>
-          </div>
-        </body>
-        </html>
-        """
-        webView.loadHTMLString(html, baseURL: failingURL)
+        let profiles = syncEngine?.profiles ?? [.defaultProfile]
+        let profile = profiles.first(where: { $0.id == tab?.profileId }) ?? .defaultProfile
+        tab?.loadError = Self.classifyLoadError(nsErr, urlString: fallbackURLString, profile: profile)
     }
 
-    private func htmlEscaped(_ raw: String) -> String {
-        raw
-            .replacingOccurrences(of: "&", with: "&amp;")
-            .replacingOccurrences(of: "<", with: "&lt;")
-            .replacingOccurrences(of: ">", with: "&gt;")
-            .replacingOccurrences(of: "\"", with: "&quot;")
-            .replacingOccurrences(of: "'", with: "&#39;")
+    func retryLoad(for tab: BrowserTab) {
+        let targetStr = tab.loadError?.urlString ?? tab.urlString
+        tab.loadError = nil
+        if let url = URL(string: targetStr), !targetStr.isEmpty {
+            load(url: url, in: tab)
+        } else {
+            tab.webView?.reload()
+        }
+    }
+
+    func switchToSystemProxyAndRetry(for tab: BrowserTab) {
+        let profiles = syncEngine?.profiles ?? [.defaultProfile]
+        if var profile = profiles.first(where: { $0.id == tab.profileId }) {
+            profile.proxyMode = .system
+            syncEngine?.upsertProfile(profile)
+            applyProfileChanges(profileId: profile.id, reloadLiveTabs: false)
+            showToast(L10n.t("已切换为系统代理并重试", "Switched to System Proxy and retrying"))
+        }
+        retryLoad(for: tab)
+    }
+
+    private static func classifyLoadError(_ nsErr: NSError, urlString: String, profile: BrowserProfile) -> TabLoadError {
+        let proxyMode = profile.proxyMode ?? .system
+        let host = URL(string: urlString)?.host ?? urlString
+        let msg = nsErr.localizedDescription
+        let lowerMsg = msg.lowercased()
+
+        let category: TabLoadErrorCategory = {
+            if nsErr.domain == NSURLErrorDomain {
+                switch nsErr.code {
+                case NSURLErrorNotConnectedToInternet, NSURLErrorNetworkConnectionLost, NSURLErrorDataNotAllowed:
+                    return .offline
+                case NSURLErrorCannotFindHost, NSURLErrorDNSLookupFailed:
+                    return .dns
+                case NSURLErrorTimedOut:
+                    return .timeout
+                case NSURLErrorServerCertificateHasBadDate,
+                     NSURLErrorServerCertificateUntrusted,
+                     NSURLErrorServerCertificateHasUnknownRoot,
+                     NSURLErrorServerCertificateNotYetValid,
+                     NSURLErrorClientCertificateRejected,
+                     NSURLErrorSecureConnectionFailed:
+                    return .ssl
+                case NSURLErrorCannotConnectToHost:
+                    return proxyMode == .custom ? .proxy : .refused
+                default:
+                    break
+                }
+            }
+            if lowerMsg.contains("proxy") || lowerMsg.contains("socks") || (proxyMode == .custom && (lowerMsg.contains("connection") || lowerMsg.contains("refused"))) {
+                return .proxy
+            }
+            if lowerMsg.contains("ssl") || lowerMsg.contains("certificate") || lowerMsg.contains("tls") {
+                return .ssl
+            }
+            return .generic
+        }()
+
+        return TabLoadError(
+            urlString: urlString,
+            host: host,
+            category: category,
+            errorCode: nsErr.code,
+            errorDomain: nsErr.domain,
+            message: msg,
+            profileId: profile.id,
+            proxyMode: proxyMode,
+            proxyRules: profile.proxyRules
+        )
     }
 
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
@@ -2135,7 +2370,8 @@ final class TabManager: NSObject, ObservableObject, WKNavigationDelegate, WKUIDe
                 }
             }
         case "passwordCapture":
-            guard let trusted = trustedOrigin(from: message),
+            guard !tab.isPrivate,
+                  let trusted = trustedOrigin(from: message),
                   let password = payload["password"] as? String,
                   !password.isEmpty else { return }
             let username = (payload["username"] as? String) ?? ""

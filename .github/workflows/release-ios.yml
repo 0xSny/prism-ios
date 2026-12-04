@@ -13,8 +13,8 @@ jobs:
   build-ios:
     runs-on: macos-15-intel
     env:
-      APP_VERSION: "1.2.0"
-      BUILD_NUMBER: "1200"
+      APP_VERSION: "1.2.1"
+      BUILD_NUMBER: "1201"
       BUNDLE_ID: "com.zzaoo.prism.mobile"
     steps:
       - name: Checkout repository
@@ -86,7 +86,7 @@ jobs:
                     "size": ${IPA_SIZE},
                     "minOSVersion": "17.0",
                     "downloadURL": "https://prism.zzaoo.com/releases/Prism-${APP_VERSION}.ipa",
-                    "localizedDescription": "v${APP_VERSION}：全新隔离身份编辑器（独立时区/网页语言/代理出口一键对齐/指纹种子重随/Cookie 清理）、纯净模式零注入隐身加固、主菜单 8 项快捷操作（页内查找/分享/去追踪参数/界面语言切换）、底部身份长按快切及 Spec v3.6 插件运行时升级。"
+                    "localizedDescription": "v${APP_VERSION}：新增无痕隐私标签页、英文网页自动翻译与 10 种目标语言选择、应用内版本更新检测、网页导出 PDF 与整页长截图、增强型断网/代理错误诊断页，以及 WebKit 进程预热与脚本缓存加载提速。"
                   }
                 ]
               }
@@ -112,10 +112,12 @@ jobs:
           name: Prism v${{ env.APP_VERSION }} (Unsigned IPA)
           body: |
             Prism v${APP_VERSION} 无签名原生 `.ipa` 与 AltStore / ESign / OmniSign / Feather 软件源。
-            - 新增：全新隔离身份编辑器（支持编辑/删除身份、8 色标识、36 预设 + IANA 全库时区搜索、21 种网页语言预设、按代理出口 IP 一键自动对齐时区/语言/地理定位、指纹种子重随与 Cookie 域名查看/清理）。
-            - 加固：纯净模式零注入、闭包 Symbol 零全局挂载、Google 登录与 Gemini/AI Studio 自动豁免。
-            - 打磨：主菜单 8 项快捷操作（页内查找、分享、复制网址、清缓存）、自动去除链接追踪参数、界面语言切换、自动云同步频率与底部身份圆点长按快切。
-            - 升级：Spec v3.2~v3.6 插件运行时与安全增强。
+            - 新增：无痕隐私浏览标签页（基于非持久容器，关闭即销毁 Cookie/缓存，不记录历史与会话）。
+            - 新增：英文网页自动翻译与 10 种目标语言选择（支持桌面端同步）。
+            - 新增：应用内版本更新检测（启动静默检查 & 菜单手动检查，发现新版红点提醒并支持一键下载 IPA）。
+            - 新增：网页导出为 PDF 与整页长截图保存至系统相册。
+            - 新增：增强型断网/代理错误诊断页（区分离线/代理/DNS/SSL，支持切回系统代理重试与页内测出口 IP）。
+            - 优化：冷启动异步预热 WebKit 进程、扩大缓存并缓存静态注入脚本，显著提升网页首开速度。
             - 无受限权限（No restricted entitlements），完整实心 AppIcon，个人证书 / 自签工具直接安装。
             - 官方自签源 URL：`https://prism.zzaoo.com/ios/repo.json`
           files: |

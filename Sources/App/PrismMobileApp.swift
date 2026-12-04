@@ -81,6 +81,13 @@ final class PrismAppStateContainer {
         }
         handoffService.startPolling(syncEngine: syncEngine)
         tabManager.checkClipboardForURL()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak tabManager] in
+            tabManager?.warmUpWebProcessIfNeeded()
+        }
+        Task {
+            try? await Task.sleep(nanoseconds: 3_000_000_000)
+            await AppUpdateChecker.shared.checkForUpdates(manual: false)
+        }
     }
 }
 

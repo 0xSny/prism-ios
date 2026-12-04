@@ -7,6 +7,25 @@ import WebKit
 final class ProfileDataStoreRegistry {
     static let shared = ProfileDataStoreRegistry()
     private var cache: [String: WKWebsiteDataStore] = [:]
+    private var privateDataStore: WKWebsiteDataStore?
+    private var cachedFpScripts: [String: (sig: String, script: WKUserScript)] = [:]
+
+    func dataStore(for profile: BrowserProfile, isPrivate: Bool) -> WKWebsiteDataStore {
+        if isPrivate {
+            let store = privateDataStore ?? WKWebsiteDataStore.nonPersistent()
+            privateDataStore = store
+            applyProxy(for: profile, to: store)
+            return store
+        }
+        return dataStore(for: profile)
+    }
+
+    func resetPrivateDataStore() async {
+        guard let store = privateDataStore else { return }
+        privateDataStore = nil
+        let types = WKWebsiteDataStore.allWebsiteDataTypes()
+        await store.removeData(ofTypes: types, modifiedSince: .distantPast)
+    }
 
     func dataStore(for profile: BrowserProfile) -> WKWebsiteDataStore {
         if profile.id == "default" {
@@ -187,7 +206,22 @@ final class ProfileDataStoreRegistry {
         let canvasNoise = profile.fingerprint.canvasNoise
 
         guard lang != nil || tz != nil || effectivePlatform != nil || hc != nil || dm != nil || geo != nil || canvasNoise else {
+            cachedFpScripts.removeValue(forKey: profile.id)
             return nil
+        }
+
+        let sig = [
+            String(effectiveSeed(for: profile)),
+            lang ?? "",
+            tz ?? "",
+            effectivePlatform ?? "",
+            hc.map(String.init) ?? "",
+            dm.map { String($0) } ?? "",
+            geo.map { "\($0.latitude),\($0.longitude)" } ?? "",
+            canvasNoise ? "1" : "0",
+        ].joined(separator: "|")
+        if let cached = cachedFpScripts[profile.id], cached.sig == sig {
+            return cached.script
         }
 
         var payload: [String: Any] = [
@@ -685,7 +719,9 @@ final class ProfileDataStoreRegistry {
         })();
         """
 
-        return WKUserScript(source: js, injectionTime: .atDocumentStart, forMainFrameOnly: false)
+        let script = WKUserScript(source: js, injectionTime: .atDocumentStart, forMainFrameOnly: false)
+        cachedFpScripts[profile.id] = (sig: sig, script: script)
+        return script
     }
 
     // MARK: - Proxy Exit Geo Probing

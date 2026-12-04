@@ -15,6 +15,7 @@ struct BrowserRootView: View {
     @ObservedObject var syncEngine: SyncEngine
     @ObservedObject var tabManager: TabManager
     @ObservedObject var handoffService: HandoffService
+    @ObservedObject private var updateChecker = AppUpdateChecker.shared
 
     @State private var showOmniboxEditor = false
     @State private var omniboxInput = ""
@@ -32,6 +33,7 @@ struct BrowserRootView: View {
     @State private var isWebKeyboardVisible = false
     @State private var topCapsuleToast: ToastNotice?
     @State private var topToastDismissTask: Task<Void, Never>?
+    @State private var editingProfileFromError: BrowserProfile?
 
     enum ActiveSheet: Identifiable, Hashable {
         case menu, account, profiles, vault, sniffer, devtools, reader, downloads, bookmarksHistory, userscripts
@@ -71,6 +73,23 @@ struct BrowserRootView: View {
                         .ignoresSafeArea(.container, edges: [.top, .bottom])
                         .ignoresSafeArea(.keyboard, edges: .bottom)
                         .transaction { $0.animation = nil }
+
+                        if let loadErr = tab.loadError {
+                            let prof = syncEngine.profiles.first(where: { $0.id == tab.profileId }) ?? .defaultProfile
+                            LoadErrorOverlayView(
+                                error: loadErr,
+                                profile: prof,
+                                canGoBack: tab.canGoBack,
+                                onRetry: { tabManager.retryLoad(for: tab) },
+                                onEditProfile: { editingProfileFromError = prof },
+                                onSwitchSystemProxy: { tabManager.switchToSystemProxyAndRetry(for: tab) },
+                                onGoBack: {
+                                    tab.loadError = nil
+                                    tab.webView?.goBack()
+                                }
+                            )
+                            .ignoresSafeArea(.container, edges: [.top, .bottom])
+                        }
 
                         // Right-edge Long Press 2.0x Gesture Strip (unobtrusive 44pt edge, restores tab.playbackRate on release)
                         if tab.hasVideo {
@@ -358,6 +377,13 @@ struct BrowserRootView: View {
         .sheet(isPresented: $showTabSwitcher) {
             TabSwitcherView(tabManager: tabManager, syncEngine: syncEngine, handoffService: handoffService)
         }
+        .sheet(item: $editingProfileFromError) { prof in
+            ProfileEditorView(syncEngine: syncEngine, tabManager: tabManager, existingProfile: prof) { _ in
+                if let active = tabManager.activeTab {
+                    tabManager.retryLoad(for: active)
+                }
+            }
+        }
         .sheet(item: $activeSheet) { sheet in
             switch sheet {
             case .menu:
@@ -578,6 +604,7 @@ private struct BottomThumbDock: View {
     @ObservedObject var syncEngine: SyncEngine
     @ObservedObject var tabManager: TabManager
     @ObservedObject var handoffService: HandoffService
+    @ObservedObject private var updateChecker = AppUpdateChecker.shared
     let onTapOmnibox: () -> Void
     var onSendPhotoToDesktop: (() -> Void)? = nil
     let onOpenTabs: () -> Void
@@ -693,9 +720,17 @@ private struct BottomThumbDock: View {
 
             // More Sheet
             Button(action: onOpenMenu) {
-                Image(systemName: "ellipsis")
-                    .font(.system(size: 16, weight: .semibold))
-                    .frame(width: 32, height: 36)
+                ZStack(alignment: .topTrailing) {
+                    Image(systemName: "ellipsis")
+                        .font(.system(size: 16, weight: .semibold))
+                        .frame(width: 32, height: 36)
+                    if updateChecker.hasUpdate {
+                        Circle()
+                            .fill(Color.red)
+                            .frame(width: 7, height: 7)
+                            .offset(x: -4, y: 7)
+                    }
+                }
             }
         }
         .padding(.horizontal, 10)
@@ -703,7 +738,10 @@ private struct BottomThumbDock: View {
         .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 26, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 26, style: .continuous)
-                .stroke(Color.primary.opacity(0.08), lineWidth: 1)
+                .stroke(
+                    activeTab?.isPrivate == true ? Color.purple.opacity(0.45) : Color.primary.opacity(0.08),
+                    lineWidth: activeTab?.isPrivate == true ? 1.4 : 1
+                )
         )
         .shadow(color: Color.black.opacity(0.14), radius: 12, x: 0, y: 4)
     }
@@ -774,7 +812,11 @@ private struct DockAddressPill: View {
                 onTapOmnibox()
             } label: {
                 HStack(spacing: 6) {
-                    if !tab.isNewTab, tab.urlString.hasPrefix("https://") {
+                    if tab.isPrivate {
+                        Image(systemName: "eye.slash.fill")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.purple)
+                    } else if !tab.isNewTab, tab.urlString.hasPrefix("https://") {
                         Image(systemName: "lock.fill")
                             .font(.system(size: 11))
                             .foregroundStyle(.green)
@@ -1244,6 +1286,32 @@ extension BrowserRootView {
             pop.permittedArrowDirections = []
         }
         presenter.present(vc, animated: true)
+    }
+
+    @MainActor
+    static func saveImageToPhotosOrShare(_ image: UIImage, onSavedToPhotos: @escaping () -> Void) {
+        Task {
+            let status = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
+            if status == .authorized || status == .limited {
+                do {
+                    try await PHPhotoLibrary.shared().performChanges {
+                        PHAssetChangeRequest.creationRequestForAsset(from: image)
+                    }
+                    await MainActor.run {
+                        UINotificationFeedbackGenerator().notificationOccurred(.success)
+                        onSavedToPhotos()
+                    }
+                } catch {
+                    await MainActor.run {
+                        presentSystemShareSheet(items: [image])
+                    }
+                }
+            } else {
+                await MainActor.run {
+                    presentSystemShareSheet(items: [image])
+                }
+            }
+        }
     }
 }
 

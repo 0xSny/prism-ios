@@ -453,6 +453,29 @@ struct PortableSettings: Codable, Equatable, Sendable {
     var omniboxEnterTopHitEnabled: Bool?
     var webDarkModeFollowTheme: Bool?
     var webDarkModeWhitelistHosts: [String]?
+    var alwaysAutoTranslateEnglish: Bool? = nil
+}
+
+enum TabLoadErrorCategory: String, Equatable, Sendable {
+    case offline
+    case dns
+    case timeout
+    case proxy
+    case ssl
+    case refused
+    case generic
+}
+
+struct TabLoadError: Equatable, Sendable {
+    var urlString: String
+    var host: String
+    var category: TabLoadErrorCategory
+    var errorCode: Int
+    var errorDomain: String
+    var message: String
+    var profileId: String
+    var proxyMode: ProxyMode
+    var proxyRules: String
 }
 
 struct SyncItemPayload: Codable, Sendable {

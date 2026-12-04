@@ -226,7 +226,7 @@ final class SyncEngine: ObservableObject {
                 "authKey": derived.authKey,
                 "deviceName": UIDevice.current.name,
                 "platform": "ios",
-                "appVersion": Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.2.0",
+                "appVersion": Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.2.1",
             ])
 
             let (data, resp) = try await URLSession.shared.data(for: req)
@@ -291,7 +291,7 @@ final class SyncEngine: ObservableObject {
                 "authKey": derived.authKey,
                 "deviceName": UIDevice.current.name,
                 "platform": "ios",
-                "appVersion": Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.2.0",
+                "appVersion": Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.2.1",
             ])
 
             let (data, resp) = try await URLSession.shared.data(for: req)
@@ -710,6 +710,9 @@ final class SyncEngine: ObservableObject {
         let storedStripTracking = UserDefaults.standard.object(forKey: "prism.stripTrackingParams") != nil
             ? UserDefaults.standard.bool(forKey: "prism.stripTrackingParams")
             : true
+        let storedAutoTranslate = UserDefaults.standard.object(forKey: "prism.autoTranslateEnglish") != nil
+            ? UserDefaults.standard.bool(forKey: "prism.autoTranslateEnglish")
+            : false
         let storedTheme = UserDefaults.standard.string(forKey: "prism.theme")
             .flatMap { AppTheme(rawValue: $0) }
         let storedEngine = UserDefaults.standard.string(forKey: "prism.searchEngine")
@@ -723,7 +726,8 @@ final class SyncEngine: ObservableObject {
             autoSyncIntervalMinutes: autoSyncIntervalMinutes,
             builtInAdblockEnabled: nil,
             blockRogueAppJumps: storedBlockAppJumps,
-            omniboxEnterTopHitEnabled: storedEnterTopHit
+            omniboxEnterTopHitEnabled: storedEnterTopHit,
+            alwaysAutoTranslateEnglish: storedAutoTranslate
         )
     }
 

@@ -6,18 +6,63 @@ struct MenuSheetView: View {
     @ObservedObject var syncEngine: SyncEngine
     @ObservedObject var tabManager: TabManager
     @ObservedObject var handoffService: HandoffService
+    @ObservedObject private var updateChecker = AppUpdateChecker.shared
     let onOpenSubSheet: (BrowserRootView.ActiveSheet) -> Void
     var onSendPhotoToDesktop: (() -> Void)? = nil
     @State private var showClearCacheConfirm = false
     @Environment(\.dismiss) private var dismiss
 
     private var appVersionLabel: String {
-        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.2.0"
+        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.2.1"
     }
 
     var body: some View {
         NavigationStack {
             List {
+                if updateChecker.hasUpdate, let latest = updateChecker.latestVersion {
+                    Section {
+                        VStack(alignment: .leading, spacing: 8) {
+                            HStack(spacing: 8) {
+                                Image(systemName: "arrow.down.app.fill")
+                                    .font(.title3)
+                                    .foregroundStyle(.blue)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(L10n.t("发现新版本 Prism v\(latest)", "Prism v\(latest) Available"))
+                                        .font(.subheadline.weight(.semibold))
+                                    if let notes = updateChecker.releaseNotes, !notes.isEmpty {
+                                        Text(notes)
+                                            .font(.caption2)
+                                            .foregroundStyle(.secondary)
+                                            .lineLimit(2)
+                                    }
+                                }
+                            }
+                            HStack(spacing: 10) {
+                                if let dlUrl = updateChecker.downloadURL {
+                                    Button {
+                                        tabManager.createTab(url: dlUrl, activate: true)
+                                        dismiss()
+                                    } label: {
+                                        Label(L10n.t("下载新版 IPA", "Download IPA"), systemImage: "arrow.down.circle.fill")
+                                            .font(.caption.weight(.semibold))
+                                    }
+                                    .buttonStyle(.borderedProminent)
+                                }
+                                Button {
+                                    UIPasteboard.general.string = AppUpdateChecker.repoURLString
+                                    tabManager.syncClipboardChangeCount()
+                                    tabManager.showToast(L10n.t("已复制自签源地址", "Repo URL copied"))
+                                } label: {
+                                    Label(L10n.t("复制自签源", "Copy Repo"), systemImage: "doc.on.doc")
+                                        .font(.caption.weight(.medium))
+                                }
+                                .buttonStyle(.bordered)
+                            }
+                        }
+                        .padding(.vertical, 4)
+                    }
+                }
+
                 Section {
                     let isNewTab = tabManager.activeTab?.isNewTab ?? true
                     let activeURL = tabManager.activeTab.flatMap { URL(string: $0.urlString) }
@@ -31,6 +76,14 @@ struct MenuSheetView: View {
                             dismiss()
                         }
                         QuickMenuTile(
+                            title: L10n.t("无痕标签", "Private"),
+                            icon: "eye.slash.fill",
+                            color: .purple
+                        ) {
+                            tabManager.createTab(url: nil, isPrivate: true, activate: true)
+                            dismiss()
+                        }
+                        QuickMenuTile(
                             title: tabManager.isCurrentBookmarked() ? L10n.t("已收藏", "Saved") : L10n.t("收藏", "Bookmark"),
                             icon: tabManager.isCurrentBookmarked() ? "star.fill" : "star",
                             color: .orange
@@ -41,7 +94,7 @@ struct MenuSheetView: View {
                         QuickMenuTile(
                             title: (tabManager.activeTab?.isTranslated == true) ? L10n.t("原文", "Original") : L10n.t("翻译", "Translate"),
                             icon: "character.book.closed",
-                            color: .purple
+                            color: .indigo
                         ) {
                             tabManager.togglePageTranslation()
                             dismiss()
@@ -49,7 +102,7 @@ struct MenuSheetView: View {
                         QuickMenuTile(
                             title: tabManager.desktopMode ? L10n.t("移动版", "Mobile") : L10n.t("桌面版", "Desktop"),
                             icon: "desktopcomputer",
-                            color: .indigo
+                            color: .teal
                         ) {
                             tabManager.toggleDesktopUserAgent()
                             dismiss()
@@ -57,7 +110,7 @@ struct MenuSheetView: View {
                         QuickMenuTile(
                             title: L10n.t("页内查找", "Find"),
                             icon: "magnifyingglass",
-                            color: .teal
+                            color: .mint
                         ) {
                             dismiss()
                             DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
@@ -79,19 +132,6 @@ struct MenuSheetView: View {
                         }
                         .disabled(isNewTab || activeURL == nil)
                         .opacity((isNewTab || activeURL == nil) ? 0.42 : 1)
-                        QuickMenuTile(
-                            title: L10n.t("复制网址", "Copy URL"),
-                            icon: "link",
-                            color: .mint
-                        ) {
-                            guard let rawUrl = tabManager.activeTab?.urlString, !rawUrl.isEmpty else { return }
-                            UIPasteboard.general.string = rawUrl
-                            tabManager.syncClipboardChangeCount()
-                            tabManager.showToast(L10n.t("已复制当前网址", "URL copied"))
-                            dismiss()
-                        }
-                        .disabled(isNewTab)
-                        .opacity(isNewTab ? 0.42 : 1)
                         QuickMenuTile(
                             title: L10n.t("清缓存", "Clear Data"),
                             icon: "eraser",
@@ -275,6 +315,50 @@ struct MenuSheetView: View {
                     } label: {
                         Label(L10n.t("移动端 DevTools 调试器", "Mobile DevTools"), systemImage: "wrench.and.screwdriver")
                     }
+
+                    Button {
+                        guard let tab = tabManager.activeTab, !tab.isNewTab, let webView = tab.webView else { return }
+                        let pageTitle = tab.title
+                        dismiss()
+                        tabManager.showToast(L10n.t("正在生成网页 PDF...", "Generating PDF..."))
+                        Task {
+                            do {
+                                let pdfURL = try await PageExportService.exportPDF(from: webView, title: pageTitle)
+                                await MainActor.run {
+                                    BrowserRootView.presentSystemShareSheet(items: [pdfURL])
+                                }
+                            } catch {
+                                await MainActor.run {
+                                    tabManager.showToast(L10n.t("导出 PDF 失败：\(error.localizedDescription)", "PDF export failed"))
+                                }
+                            }
+                        }
+                    } label: {
+                        Label(L10n.t("导出网页为 PDF", "Export Page as PDF"), systemImage: "doc.richtext")
+                    }
+                    .disabled(tabManager.activeTab?.isNewTab != false)
+
+                    Button {
+                        guard let tab = tabManager.activeTab, !tab.isNewTab, let webView = tab.webView else { return }
+                        dismiss()
+                        tabManager.showToast(L10n.t("正在拼接整页长截图...", "Capturing full-page screenshot..."))
+                        Task {
+                            if let image = await PageExportService.captureFullPageScreenshot(from: webView) {
+                                await MainActor.run {
+                                    BrowserRootView.saveImageToPhotosOrShare(image) {
+                                        tabManager.showToast(L10n.t("整页长截图已保存到相册", "Full-page screenshot saved to Photos"))
+                                    }
+                                }
+                            } else {
+                                await MainActor.run {
+                                    tabManager.showToast(L10n.t("长截图生成失败，请重试", "Screenshot failed"))
+                                }
+                            }
+                        }
+                    } label: {
+                        Label(L10n.t("整页长截图（保存相册）", "Full-Page Screenshot"), systemImage: "camera.viewfinder")
+                    }
+                    .disabled(tabManager.activeTab?.isNewTab != false)
                 }
 
                 Section(L10n.t("防护与偏好", "Protection & Preferences")) {
@@ -321,6 +405,12 @@ struct MenuSheetView: View {
                                 ),
                                 systemImage: "hand.raised.slash"
                             )
+                        }
+                    }
+                    Toggle(L10n.t("英文网页自动翻译", "Auto-Translate English Pages"), isOn: $tabManager.autoTranslateEnglish)
+                    Picker(L10n.t("翻译目标语言", "Translation Target"), selection: $tabManager.translationTargetLang) {
+                        ForEach(TranslatorService.targetLanguages) { opt in
+                            Text(L10n.t(opt.labelZh, opt.labelEn)).tag(opt.code)
                         }
                     }
                     Toggle(L10n.t("自动去除链接追踪参数", "Strip Link Tracking Parameters"), isOn: $tabManager.stripTrackingParams)
@@ -372,6 +462,39 @@ struct MenuSheetView: View {
                             Text(L10n.t("每 30 分钟", "Every 30 min")).tag(30)
                         }
                     }
+
+                    Button {
+                        Task {
+                            await updateChecker.checkForUpdates(manual: true)
+                            if let err = updateChecker.lastCheckError {
+                                tabManager.showToast(L10n.t("检查更新失败：\(err)", "Update check failed: \(err)"))
+                            } else if updateChecker.hasUpdate, let v = updateChecker.latestVersion {
+                                tabManager.showToast(L10n.t("发现新版本 Prism v\(v)", "Prism v\(v) available"))
+                            } else {
+                                tabManager.showToast(L10n.t("已是最新版本 (v\(appVersionLabel))", "Up to date (v\(appVersionLabel))"))
+                            }
+                        }
+                    } label: {
+                        HStack {
+                            Label(L10n.t("检查版本更新", "Check for Updates"), systemImage: "arrow.triangle.2.circlepath.circle")
+                            Spacer()
+                            if updateChecker.isChecking {
+                                ProgressView().controlSize(.small)
+                            } else if updateChecker.hasUpdate, let v = updateChecker.latestVersion {
+                                Text("v\(v)")
+                                    .font(.caption.weight(.bold))
+                                    .foregroundStyle(.white)
+                                    .padding(.horizontal, 7)
+                                    .padding(.vertical, 2)
+                                    .background(Color.red, in: Capsule())
+                            } else {
+                                Text("v\(appVersionLabel)")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                    .disabled(updateChecker.isChecking)
                 }
             }
             .navigationTitle("Prism v\(appVersionLabel)")

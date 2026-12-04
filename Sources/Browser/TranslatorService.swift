@@ -1,8 +1,65 @@
 import Foundation
 import WebKit
 
+struct TranslationLanguageOption: Identifiable, Hashable, Sendable {
+    var id: String { code }
+    let code: String
+    let labelZh: String
+    let labelEn: String
+}
+
 enum TranslatorService {
     private static let chunkSize = 25
+
+    static let targetLanguages: [TranslationLanguageOption] = [
+        TranslationLanguageOption(code: "zh-CN", labelZh: "简体中文", labelEn: "Chinese (Simplified)"),
+        TranslationLanguageOption(code: "zh-TW", labelZh: "繁体中文", labelEn: "Chinese (Traditional)"),
+        TranslationLanguageOption(code: "en", labelZh: "英语", labelEn: "English"),
+        TranslationLanguageOption(code: "ja", labelZh: "日语", labelEn: "Japanese"),
+        TranslationLanguageOption(code: "ko", labelZh: "韩语", labelEn: "Korean"),
+        TranslationLanguageOption(code: "fr", labelZh: "法语", labelEn: "French"),
+        TranslationLanguageOption(code: "de", labelZh: "德语", labelEn: "German"),
+        TranslationLanguageOption(code: "es", labelZh: "西班牙语", labelEn: "Spanish"),
+        TranslationLanguageOption(code: "ru", labelZh: "俄语", labelEn: "Russian"),
+        TranslationLanguageOption(code: "pt", labelZh: "葡萄牙语", labelEn: "Portuguese"),
+    ]
+
+    static let detectPageLanguageJS = """
+    (function() {
+      try {
+        const htmlLang = (document.documentElement && document.documentElement.lang || '').trim().toLowerCase();
+        const metaEl = document.querySelector('meta[http-equiv="content-language" i]');
+        const metaLang = metaEl ? (metaEl.getAttribute('content') || '').trim().toLowerCase() : '';
+        const text = ((document.body && document.body.innerText) || '').slice(0, 700);
+        let latin = 0, cjk = 0;
+        for (let i = 0; i < text.length; i++) {
+          const code = text.charCodeAt(i);
+          if ((code >= 65 && code <= 90) || (code >= 97 && code <= 122)) latin++;
+          else if (code >= 0x4e00 && code <= 0x9fff) cjk++;
+        }
+        const totalAlpha = latin + cjk;
+        const langHint = htmlLang || metaLang;
+        const isEnHint = langHint.startsWith('en');
+        const isLikelyEnglish = totalAlpha >= 40 && cjk < 12 && (latin / Math.max(1, totalAlpha)) > 0.72 && (langHint === '' || isEnHint || !langHint.startsWith('zh'));
+        return { htmlLang: langHint, isLikelyEnglish: isLikelyEnglish, textLength: text.length };
+      } catch (e) {
+        return { htmlLang: '', isLikelyEnglish: false, textLength: 0 };
+      }
+    })();
+    """
+
+    static let resetTranslationCacheJS = """
+    (function() {
+      if (window.__prismOrigTexts) {
+        for (const item of window.__prismOrigTexts) {
+          if (item.node && item.orig !== undefined) item.node.nodeValue = item.orig;
+        }
+      }
+      window.__prismOrigTexts = null;
+      window.__prismTranslatedActive = false;
+      return true;
+    })();
+    """
 
     static func translateBatch(_ texts: [String], targetLang: String = "zh-CN") async -> (texts: [String], ok: Bool) {
         guard !texts.isEmpty else { return ([], true) }
