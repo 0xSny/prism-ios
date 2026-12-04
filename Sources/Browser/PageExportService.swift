@@ -50,7 +50,7 @@ enum PageExportService {
             cfg.afterScreenUpdates = true
             cfg.rect = CGRect(x: 0, y: snapOffsetInView, width: totalWidth, height: sliceHeight)
 
-            guard let tileImage = try? await webView.takeSnapshot(with: cfg) else {
+            guard let tileImage = await takeSnapshotAsync(webView: webView, configuration: cfg) else {
                 break
             }
             tiles.append((y: offsetY, rectHeight: sliceHeight, image: tileImage))
@@ -66,6 +66,14 @@ enum PageExportService {
         return renderer.image { _ in
             for tile in tiles {
                 tile.image.draw(in: CGRect(x: 0, y: tile.y, width: totalWidth, height: tile.rectHeight))
+            }
+        }
+    }
+
+    private static func takeSnapshotAsync(webView: WKWebView, configuration: WKSnapshotConfiguration) async -> UIImage? {
+        await withCheckedContinuation { continuation in
+            webView.takeSnapshot(with: configuration) { image, _ in
+                continuation.resume(returning: image)
             }
         }
     }

@@ -210,16 +210,22 @@ final class ProfileDataStoreRegistry {
             return nil
         }
 
-        let sig = [
-            String(effectiveSeed(for: profile)),
+        let seedStr = String(effectiveSeed(for: profile))
+        let hcStr = hc.map { String($0) } ?? ""
+        let dmStr = dm.map { String($0) } ?? ""
+        let geoStr = geo.map { "\($0.latitude),\($0.longitude)" } ?? ""
+        let canvasStr = canvasNoise ? "1" : "0"
+        let sigParts: [String] = [
+            seedStr,
             lang ?? "",
             tz ?? "",
             effectivePlatform ?? "",
-            hc.map(String.init) ?? "",
-            dm.map { String($0) } ?? "",
-            geo.map { "\($0.latitude),\($0.longitude)" } ?? "",
-            canvasNoise ? "1" : "0",
-        ].joined(separator: "|")
+            hcStr,
+            dmStr,
+            geoStr,
+            canvasStr,
+        ]
+        let sig = sigParts.joined(separator: "|")
         if let cached = cachedFpScripts[profile.id], cached.sig == sig {
             return cached.script
         }
