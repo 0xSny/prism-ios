@@ -253,7 +253,7 @@ struct ProfileEditorView: View {
                             ProgressView().controlSize(.small)
                         } else {
                             Image(systemName: "location.viewfinder")
-                                .foregroundStyle(.emeraldFallback)
+                                .foregroundStyle(Color.emeraldFallback)
                         }
                         Text(L10n.t("立即按代理 IP 对齐时区与语言", "Align Now from Proxy Exit IP"))
                     }

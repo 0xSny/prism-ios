@@ -1701,6 +1701,7 @@ private struct SidebarPluginWebView: UIViewRepresentable {
 
             case "kernel.session.importBundle":
                 guard requireKernelPerm("kernel.session", id: id) else { return }
+                let targetPid = (params["profileId"] as? String) ?? profile.id
                 let bundle = params["bundle"] as? [String: Any] ?? [:]
                 let rawCookies = bundle["cookies"] as? [[String: Any]] ?? []
                 Task { @MainActor in
@@ -2121,8 +2122,8 @@ private struct SidebarPluginWebView: UIViewRepresentable {
             case "bookmarks.list":
                 guard hasPerm("bookmarks") else { return reply(id, ok: false, error: "Permission bookmarks denied") }
                 let parentId = params["parentId"] as? String
-                let list = syncEngine.bookmarks.filter { parentId == nil ? true : $0.parentId == parentId }.map {
-                    ["id": $0.id, "title": $0.title, "url": $0.url ?? "", "type": $0.type ?? "url", "parentId": $0.parentId ?? NSNull()]
+                let list: [[String: Any]] = syncEngine.bookmarks.filter { parentId == nil ? true : $0.parentId == parentId }.map {
+                    ["id": $0.id, "title": $0.title, "url": $0.url, "type": $0.type ?? "url", "parentId": ($0.parentId as Any?) ?? NSNull()]
                 }
                 reply(id, ok: true, data: list)
 
@@ -2146,7 +2147,9 @@ private struct SidebarPluginWebView: UIViewRepresentable {
             case "bookmarks.remove":
                 guard hasPerm("bookmarks") else { return reply(id, ok: false, error: "Permission bookmarks denied") }
                 let bid = params["id"] as? String ?? ""
-                syncEngine.recordDeletedBookmark(bid)
+                if let targetBm = syncEngine.bookmarks.first(where: { $0.id == bid }) {
+                    syncEngine.recordDeletedBookmark(targetBm)
+                }
                 reply(id, ok: true, data: ["ok": true])
 
             case "history.search":
@@ -2160,7 +2163,7 @@ private struct SidebarPluginWebView: UIViewRepresentable {
                 guard hasPerm("history") else { return reply(id, ok: false, error: "Permission history denied") }
                 let targetUrl = params["url"] as? String ?? ""
                 let matches = syncEngine.history.filter { $0.profileId == profile.id && $0.url == targetUrl }
-                for m in matches { syncEngine.recordDeletedHistory(m.id) }
+                for m in matches { syncEngine.recordDeletedHistory(m) }
                 reply(id, ok: true, data: ["deleted": matches.count])
 
             case "net.ws.open":

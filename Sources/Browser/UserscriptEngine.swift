@@ -290,7 +290,7 @@ final class UserscriptStorageStore {
     }
 }
 
-enum AnyCodableValue: Codable {
+enum AnyCodableValue: Codable, Equatable, Sendable {
     case string(String)
     case int(Int)
     case double(Double)

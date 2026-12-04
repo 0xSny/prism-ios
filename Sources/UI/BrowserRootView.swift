@@ -395,12 +395,10 @@ struct BrowserRootView: View {
                 UserscriptsSheetView(syncEngine: syncEngine, tabManager: tabManager)
             case .pluginPopover(let pluginId):
                 if let plugin = syncEngine.sidebarPlugins.first(where: { $0.id == pluginId && $0.enabled }) {
-                    let activeProfile = syncEngine.profiles.first(where: { $0.id == tabManager.activeTab?.profileId }) ?? .defaultProfile
-                    SidebarPluginHostView(
+                    SidebarPluginRunnerSheet(
                         plugin: plugin,
-                        profile: activeProfile,
-                        tabManager: tabManager,
-                        syncEngine: syncEngine
+                        syncEngine: syncEngine,
+                        tabManager: tabManager
                     )
                     .presentationDetents([.medium, .large])
                 } else {
