@@ -289,20 +289,25 @@ enum AppJumpShield {
 
     static func antiHijackScriptSource(enabled: Bool) -> String {
         let initialBool = enabled ? "true" : "false"
-        return """
-        window.__prismAppJumpShieldEnabled = \(initialBool);
-        """ + coreAntiHijackJS
+        let header = """
+        \(ProfileFingerprintBypass.jsBypassCheckSnippet)
+        const __shieldSym = Symbol.for('\(MediaSnifferScripts.shieldGuardSymbolKey)');
+        const __ctrlEvent = '\(MediaSnifferScripts.controlEventName)';
+        const __msgEvent = '\(MediaSnifferScripts.messageEventName)';
+        let shieldEnabled = \(initialBool);
+        """
+        return "(function() {\n" + header + "\n" + coreAntiHijackJS
     }
 
     private static let coreAntiHijackJS = #"""
-    (function() {
-      if (window.__prismAppJumpShieldInstalled) {
-        if (typeof window.__prismSetAppJumpShield === 'function') {
-          window.__prismSetAppJumpShield(window.__prismAppJumpShieldEnabled);
-        }
+      if (document[__shieldSym]) {
         return;
       }
-      window.__prismAppJumpShieldInstalled = true;
+      try {
+        Object.defineProperty(document, __shieldSym, { value: 1, enumerable: false, configurable: false });
+      } catch (_) {
+        document[__shieldSym] = 1;
+      }
 
       const ALLOWED_SCHEMES = new Set(['http:', 'https:', 'about:', 'blob:', 'data:', 'javascript:', 'file:', 'prism:']);
       const STORE_HOSTS = new Set(['apps.apple.com', 'itunes.apple.com']);
@@ -330,8 +335,9 @@ enum AppJumpShield {
         if (now - lastNativeGestureNotifyAt >= 100) {
           lastNativeGestureNotifyAt = now;
           try {
-            window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.prismBridge &&
-              window.webkit.messageHandlers.prismBridge.postMessage({ type: 'userGesture', payload: {} });
+            document.dispatchEvent(new CustomEvent(__msgEvent, {
+              detail: JSON.stringify({ type: 'userGesture', payload: {} })
+            }));
           } catch (e) {}
         }
       };
@@ -413,7 +419,7 @@ enum AppJumpShield {
       try {
         const origSetAttr = HTMLIFrameElement.prototype.setAttribute;
         HTMLIFrameElement.prototype.setAttribute = function(name, value) {
-          if (window.__prismAppJumpShieldEnabled && typeof name === 'string' && name.toLowerCase() === 'src') {
+          if (shieldEnabled && typeof name === 'string' && name.toLowerCase() === 'src') {
             if (isBlockedOrGateway(String(value || ''))) {
               return;
             }
@@ -428,7 +434,7 @@ enum AppJumpShield {
             enumerable: srcDesc.enumerable,
             get: srcDesc.get,
             set: function(value) {
-              if (window.__prismAppJumpShieldEnabled && isBlockedOrGateway(String(value || ''))) {
+              if (shieldEnabled && isBlockedOrGateway(String(value || ''))) {
                 return;
               }
               return srcDesc.set.call(this, value);
@@ -440,7 +446,7 @@ enum AppJumpShield {
       try {
         const origOpen = window.open;
         window.open = function(url, target, features) {
-          if (window.__prismAppJumpShieldEnabled && typeof url === 'string' && url.trim()) {
+          if (shieldEnabled && typeof url === 'string' && url.trim()) {
             if (isGateway(url)) {
               const clean = tryUnwrapGateway(url);
               if (clean && hasRecentGesture(850)) {
@@ -495,7 +501,7 @@ enum AppJumpShield {
       };
 
       const canSafelyWriteClipboard = () => {
-        if (!window.__prismAppJumpShieldEnabled) return true;
+        if (!shieldEnabled) return true;
         if (hasRecentGesture(1500) && isExplicitCopyControl(lastGestureTarget)) {
           return true;
         }
@@ -604,26 +610,35 @@ enum AppJumpShield {
       };
 
       const ruleSet = (window === window.top) ? getUnfolderRuleSet() : null;
-      const STYLE_ID = '__prism_unfolder_css';
+      let unfolderStyleEl = null;
 
       const applyUnfolderStyle = () => {
         if (!ruleSet) return;
-        const existing = document.getElementById(STYLE_ID);
-        if (!window.__prismAppJumpShieldEnabled) {
-          if (existing) existing.remove();
+        if (!shieldEnabled) {
+          if (unfolderStyleEl && unfolderStyleEl.parentNode) {
+            unfolderStyleEl.parentNode.removeChild(unfolderStyleEl);
+          }
+          unfolderStyleEl = null;
           return;
         }
-        if (existing) return;
+        if (unfolderStyleEl && unfolderStyleEl.parentNode) return;
         const style = document.createElement('style');
-        style.id = STYLE_ID;
         style.textContent = ruleSet.css;
         (document.head || document.documentElement).appendChild(style);
+        unfolderStyleEl = style;
       };
 
-      window.__prismSetAppJumpShield = function(enabled) {
-        window.__prismAppJumpShieldEnabled = Boolean(enabled);
-        applyUnfolderStyle();
-      };
+      document.addEventListener(__ctrlEvent, (e) => {
+        try {
+          const raw = e && e.detail;
+          if (typeof raw !== 'string') return;
+          const msg = JSON.parse(raw);
+          if (msg && typeof msg.appJumpShield === 'boolean') {
+            shieldEnabled = msg.appJumpShield;
+            applyUnfolderStyle();
+          }
+        } catch (_) {}
+      }, true);
 
       if (ruleSet) {
         if (document.head || document.documentElement) applyUnfolderStyle();
@@ -631,7 +646,7 @@ enum AppJumpShield {
         document.addEventListener('DOMContentLoaded', applyUnfolderStyle, { once: true });
 
         document.addEventListener('click', (e) => {
-          if (!window.__prismAppJumpShieldEnabled) return;
+          if (!shieldEnabled) return;
           const btn = e.target && e.target.closest && e.target.closest('a, button, [role="button"], .ContentItem-expandButton, .btn-readmore, .packupArrow, .open-app, .OpenInAppButton');
           if (!btn) return;
           const label = ((btn.innerText || btn.textContent || '') + ' ' + (btn.className || '')).trim();

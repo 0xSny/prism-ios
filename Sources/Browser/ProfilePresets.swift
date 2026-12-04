@@ -36,7 +36,28 @@ enum ProfileFingerprintBypass {
         "ogs.google.com",
         "gemini.google.com",
         "aistudio.google.com",
+        "bard.google.com",
+        "makersuite.google.com",
     ]
+
+    static let jsBypassCheckSnippet: String = """
+    try {
+      const __bh = (location.hostname || '').toLowerCase();
+      if (__bh && (
+        __bh === 'accounts.google.com' ||
+        __bh.startsWith('accounts.google.') ||
+        __bh === 'accounts.youtube.com' ||
+        __bh === 'myaccount.google.com' ||
+        __bh === 'gds.google.com' ||
+        __bh === 'consent.google.com' ||
+        __bh === 'ogs.google.com' ||
+        __bh === 'gemini.google.com' ||
+        __bh === 'aistudio.google.com' ||
+        __bh === 'bard.google.com' ||
+        __bh === 'makersuite.google.com'
+      )) return;
+    } catch (_) {}
+    """
 
     static func isBypassURL(_ url: URL?) -> Bool {
         guard let url,
@@ -46,7 +67,7 @@ enum ProfileFingerprintBypass {
               !host.isEmpty else {
             return false
         }
-        return bypassHosts.contains(host)
+        return bypassHosts.contains(host) || host.hasPrefix("accounts.google.")
     }
 }
 

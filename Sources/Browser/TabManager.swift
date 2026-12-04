@@ -57,6 +57,7 @@ final class BrowserTab: ObservableObject, Identifiable {
     var webView: WKWebView?
     var topBackdropColor: UIColor?
     var pendingSeekSeconds: Double? = nil
+    var lastCleanedRedirectURL: String? = nil
     var lastScriptSignature: String = ""
     var lastTranslatedTargetLang: String? = nil
     var lastUserInteractionAt: TimeInterval = 0
@@ -275,27 +276,44 @@ final class TabManager: NSObject, ObservableObject, WKNavigationDelegate, WKUIDe
     private static let cachedShieldOnScript = WKUserScript(
         source: AppJumpShield.antiHijackScriptSource(enabled: true),
         injectionTime: .atDocumentStart,
-        forMainFrameOnly: false
+        forMainFrameOnly: false,
+        in: .page
     )
     private static let cachedShieldOffScript = WKUserScript(
         source: AppJumpShield.antiHijackScriptSource(enabled: false),
         injectionTime: .atDocumentStart,
-        forMainFrameOnly: false
+        forMainFrameOnly: false,
+        in: .page
     )
-    private static let cachedMediaSnifferScript = WKUserScript(
-        source: MediaSnifferScripts.injectScriptSource,
+    private static let cachedMainWorldHookOnScript = WKUserScript(
+        source: MediaSnifferScripts.mainWorldHookScriptSource(initialDevToolsEnabled: true),
         injectionTime: .atDocumentStart,
-        forMainFrameOnly: false
+        forMainFrameOnly: false,
+        in: .page
+    )
+    private static let cachedMainWorldHookOffScript = WKUserScript(
+        source: MediaSnifferScripts.mainWorldHookScriptSource(initialDevToolsEnabled: false),
+        injectionTime: .atDocumentStart,
+        forMainFrameOnly: false,
+        in: .page
+    )
+    private static let cachedIsolatedBridgeScript = WKUserScript(
+        source: MediaSnifferScripts.isolatedBridgeScriptSource,
+        injectionTime: .atDocumentStart,
+        forMainFrameOnly: false,
+        in: .defaultClient
     )
     private static let cachedImeHealerScript = WKUserScript(
         source: MediaSnifferScripts.imeCodeMirrorHealerSource,
         injectionTime: .atDocumentEnd,
-        forMainFrameOnly: false
+        forMainFrameOnly: false,
+        in: .page
     )
     private static let cachedDarkEndScript = WKUserScript(
         source: WebDarkModeScripts.documentEndSource(),
         injectionTime: .atDocumentEnd,
-        forMainFrameOnly: true
+        forMainFrameOnly: true,
+        in: .defaultClient
     )
 
     weak var syncEngine: SyncEngine?
@@ -379,14 +397,14 @@ final class TabManager: NSObject, ObservableObject, WKNavigationDelegate, WKUIDe
                       let webView = targetTab.webView else { return }
                 switch action {
                 case "play":
-                    webView.evaluateJavaScript("window.__prismVideoControl && window.__prismVideoControl('play');", completionHandler: nil)
+                    webView.evaluateJavaScript("window.__prismVideoControl && window.__prismVideoControl('play');", in: nil, in: .defaultClient, completionHandler: nil)
                 case "pause":
-                    webView.evaluateJavaScript("window.__prismVideoControl && window.__prismVideoControl('pause');", completionHandler: nil)
+                    webView.evaluateJavaScript("window.__prismVideoControl && window.__prismVideoControl('pause');", in: nil, in: .defaultClient, completionHandler: nil)
                 case "toggle", "togglePlay":
-                    webView.evaluateJavaScript("window.__prismVideoControl && window.__prismVideoControl('togglePlay');", completionHandler: nil)
+                    webView.evaluateJavaScript("window.__prismVideoControl && window.__prismVideoControl('togglePlay');", in: nil, in: .defaultClient, completionHandler: nil)
                 case "seek", "seekTo":
                     let sec = max(0, positionSeconds ?? 0)
-                    webView.evaluateJavaScript("window.__prismVideoControl && window.__prismVideoControl('seekTo', \(sec));", completionHandler: nil)
+                    webView.evaluateJavaScript("window.__prismVideoControl && window.__prismVideoControl('seekTo', \(sec));", in: nil, in: .defaultClient, completionHandler: nil)
                 default:
                     break
                 }
@@ -810,9 +828,13 @@ final class TabManager: NSObject, ObservableObject, WKNavigationDelegate, WKUIDe
 
     func setDevToolsActive(_ active: Bool) {
         devToolsActive = active
-        let jsFlag = active ? "true" : "false"
+        let js = MediaSnifferScripts.controlEventDispatchJS(payloadJSON: "{\"devTools\":\(active ? "true" : "false")}")
+        let profiles = syncEngine?.profiles ?? [.defaultProfile]
         for tab in tabs {
-            tab.webView?.evaluateJavaScript("window.__prismDevToolsEnabled = \(jsFlag);", completionHandler: nil)
+            guard let webView = tab.webView else { continue }
+            let profile = profiles.first(where: { $0.id == tab.profileId }) ?? .defaultProfile
+            configureUserScripts(on: webView.configuration.userContentController, profile: profile, initialURL: webView.url ?? URL(string: tab.urlString), tab: tab, force: true)
+            webView.evaluateJavaScript(js, in: nil, in: .page, completionHandler: nil)
         }
     }
 
@@ -958,11 +980,9 @@ final class TabManager: NSObject, ObservableObject, WKNavigationDelegate, WKUIDe
             let profile = profiles.first(where: { $0.id == tab.profileId }) ?? .defaultProfile
             let pageURL = webView.url ?? URL(string: tab.urlString)
             let enabled = blockRogueAppJumps && profile.fingerprint.blockTrackers && !isHostAppJumpWhitelisted(pageURL)
-            configureUserScripts(on: webView.configuration.userContentController, profile: profile, initialURL: pageURL)
-            webView.evaluateJavaScript(
-                "window.__prismSetAppJumpShield && window.__prismSetAppJumpShield(\(enabled ? "true" : "false"));",
-                completionHandler: nil
-            )
+            configureUserScripts(on: webView.configuration.userContentController, profile: profile, initialURL: pageURL, tab: tab)
+            let js = MediaSnifferScripts.controlEventDispatchJS(payloadJSON: "{\"appJumpShield\":\(enabled ? "true" : "false")}")
+            webView.evaluateJavaScript(js, in: nil, in: .page, completionHandler: nil)
         }
     }
 
@@ -975,8 +995,9 @@ final class TabManager: NSObject, ObservableObject, WKNavigationDelegate, WKUIDe
             completion(nil)
             return
         }
-        webView.evaluateJavaScript(MediaSnifferScripts.extractReaderJS) { result, _ in
-            guard let dict = result as? [String: Any],
+        webView.evaluateJavaScript(MediaSnifferScripts.extractReaderJS, in: nil, in: .defaultClient) { result in
+            guard case .success(let rawVal) = result,
+                  let dict = rawVal as? [String: Any],
                   let paragraphs = dict["paragraphs"] as? [String],
                   !paragraphs.isEmpty else {
                 Task { @MainActor in completion(nil) }
@@ -1091,11 +1112,10 @@ final class TabManager: NSObject, ObservableObject, WKNavigationDelegate, WKUIDe
 
         let ucc = config.userContentController
         let bridgeHandler = WeakScriptMessageHandler(self)
-        ucc.add(bridgeHandler, name: "prismBridge")
-        ucc.add(bridgeHandler, name: "prismTopColor")
+        ucc.add(bridgeHandler, contentWorld: .defaultClient, name: "prismBridge")
+        ucc.add(bridgeHandler, contentWorld: .defaultClient, name: "prismTopColor")
         ucc.add(bridgeHandler, contentWorld: .defaultClient, name: "prismGmBridge")
-        ucc.add(bridgeHandler, contentWorld: .page, name: "prismGmBridge")
-        configureUserScripts(on: ucc, profile: profile, initialURL: URL(string: tab.urlString))
+        configureUserScripts(on: ucc, profile: profile, initialURL: URL(string: tab.urlString), tab: tab)
         AdBlockManager.shared.apply(to: ucc, enabled: adblockEnabled && profile.fingerprint.blockTrackers)
         PluginNetRulesEngine.shared.apply(to: ucc, plugins: syncEngine?.sidebarPlugins ?? [], profileId: profile.id)
 
@@ -1172,7 +1192,7 @@ final class TabManager: NSObject, ObservableObject, WKNavigationDelegate, WKUIDe
                 if let themeColor = webView.themeColor {
                     self.applySampledTopColor(themeColor, to: webView, for: tab)
                 } else {
-                    webView.evaluateJavaScript("window.__prismSampleTopColor && window.__prismSampleTopColor(true);", completionHandler: nil)
+                    webView.evaluateJavaScript("window.__prismSampleTopColor && window.__prismSampleTopColor(true);", in: nil, in: .defaultClient, completionHandler: nil)
                 }
             }
         }
@@ -1180,16 +1200,26 @@ final class TabManager: NSObject, ObservableObject, WKNavigationDelegate, WKUIDe
         return webView
     }
 
-    private func configureUserScripts(on ucc: WKUserContentController, profile: BrowserProfile, initialURL: URL?, force: Bool = true) {
+    private func configureUserScripts(on ucc: WKUserContentController, profile: BrowserProfile, initialURL: URL?, tab: BrowserTab? = nil, force: Bool = true) {
         let shieldEnabled = blockRogueAppJumps && profile.fingerprint.blockTrackers && !isHostAppJumpWhitelisted(initialURL)
         let fpScript = ProfileDataStoreRegistry.shared.fingerprintUserScript(for: profile)
         let personaSig = ProfileDataStoreRegistry.shared.personaSignature(for: profile)
         let darkSig = "\(appTheme.rawValue)|\(webDarkModeFollowTheme ? 1 : 0)|\(webDarkModeWhitelistHosts.sorted().joined(separator: ","))"
         let allUserscripts = syncEngine?.userscripts ?? []
         let allPlugins = syncEngine?.sidebarPlugins ?? []
+        let needsPageGmBridge = allUserscripts.contains { item in
+            guard item.enabled,
+                  item.disabledProfileIds?.contains(profile.id) != true,
+                  UserscriptMetaParser.matchesPlatform(item.meta, platform: "ios") else {
+                return false
+            }
+            let isMainNone = item.meta.grants.count == 1 && item.meta.grants[0] == "none"
+            return !isMainNone && (item.meta.injectInto == "page" || (item.meta.injectInto != "content" && item.meta.grants.contains("unsafeWindow")))
+        }
         let scriptSig = [
             shieldEnabled ? "1" : "0",
             devToolsActive ? "1" : "0",
+            needsPageGmBridge ? "1" : "0",
             personaSig,
             profile.id,
             darkSig,
@@ -1197,21 +1227,24 @@ final class TabManager: NSObject, ObservableObject, WKNavigationDelegate, WKUIDe
             String(allPlugins.count),
         ].joined(separator: "#")
 
-        if !force, let ownerTab = tabs.first(where: { $0.webView?.configuration.userContentController === ucc }),
-           ownerTab.lastScriptSignature == scriptSig {
+        let ownerTab = tab ?? tabs.first(where: { $0.webView?.configuration.userContentController === ucc })
+        if !force, let ownerTab, ownerTab.lastScriptSignature == scriptSig {
             return
         }
-        if let ownerTab = tabs.first(where: { $0.webView?.configuration.userContentController === ucc }) {
+        if let ownerTab {
             ownerTab.lastScriptSignature = scriptSig
+        }
+
+        ucc.removeScriptMessageHandler(forName: "prismGmBridge", contentWorld: .page)
+        if needsPageGmBridge {
+            ucc.add(WeakScriptMessageHandler(self), contentWorld: .page, name: "prismGmBridge")
         }
 
         ucc.removeAllUserScripts()
         ucc.addUserScript(shieldEnabled ? Self.cachedShieldOnScript : Self.cachedShieldOffScript)
-        ucc.addUserScript(Self.cachedMediaSnifferScript)
+        ucc.addUserScript(devToolsActive ? Self.cachedMainWorldHookOnScript : Self.cachedMainWorldHookOffScript)
+        ucc.addUserScript(Self.cachedIsolatedBridgeScript)
         ucc.addUserScript(Self.cachedImeHealerScript)
-        if devToolsActive {
-            ucc.addUserScript(WKUserScript(source: "window.__prismDevToolsEnabled = true;", injectionTime: .atDocumentStart, forMainFrameOnly: false))
-        }
         if let fpScript {
             ucc.addUserScript(fpScript)
         }
@@ -1224,7 +1257,7 @@ final class TabManager: NSObject, ObservableObject, WKNavigationDelegate, WKUIDe
                 followThemeDark: webDarkModeFollowTheme,
                 whitelistHosts: webDarkModeWhitelistHosts
             )
-            startScriptObj = WKUserScript(source: startScript, injectionTime: .atDocumentStart, forMainFrameOnly: true)
+            startScriptObj = WKUserScript(source: startScript, injectionTime: .atDocumentStart, forMainFrameOnly: true, in: .defaultClient)
             cachedDarkStartScript = (sig: darkSig, script: startScriptObj)
         }
         ucc.addUserScript(startScriptObj)
@@ -1373,6 +1406,8 @@ final class TabManager: NSObject, ObservableObject, WKNavigationDelegate, WKUIDe
         StatusBarStyleManager.shared.applyStyle(for: baselineColor, fallbackTrait: trait)
         webView.evaluateJavaScript(
             "window.__prismOnTraitChanged && window.__prismOnTraitChanged();",
+            in: nil,
+            in: .defaultClient,
             completionHandler: nil
         )
     }
@@ -1402,6 +1437,8 @@ final class TabManager: NSObject, ObservableObject, WKNavigationDelegate, WKUIDe
             let enabled = effectiveWebDarkEnabled(for: targetURL)
             webView.evaluateJavaScript(
                 "window.__prismSyncConfig && window.__prismSyncConfig(\"\(appTheme.rawValue)\", \(followStr), \(whitelistJSON)); window.__prismSetWebDark && window.__prismSetWebDark(\(enabled ? "true" : "false")); window.__prismOnTraitChanged && window.__prismOnTraitChanged();",
+                in: nil,
+                in: .defaultClient,
                 completionHandler: nil
             )
         }
@@ -1422,11 +1459,13 @@ final class TabManager: NSObject, ObservableObject, WKNavigationDelegate, WKUIDe
             let targetURL = webView.url ?? URL(string: tab.urlString)
             applyWebDarkAppearance(to: webView, url: targetURL)
             let profile = profiles.first(where: { $0.id == tab.profileId }) ?? .defaultProfile
-            configureUserScripts(on: webView.configuration.userContentController, profile: profile, initialURL: targetURL)
+            configureUserScripts(on: webView.configuration.userContentController, profile: profile, initialURL: targetURL, tab: tab)
             let enabled = effectiveWebDarkEnabled(for: targetURL)
             let followStr = webDarkModeFollowTheme ? "true" : "false"
             webView.evaluateJavaScript(
                 "window.__prismSyncConfig && window.__prismSyncConfig(\"\(appTheme.rawValue)\", \(followStr), \(whitelistJSON)); window.__prismSetWebDark && window.__prismSetWebDark(\(enabled ? "true" : "false"));",
+                in: nil,
+                in: .defaultClient,
                 completionHandler: nil
             )
         }
@@ -1546,7 +1585,7 @@ final class TabManager: NSObject, ObservableObject, WKNavigationDelegate, WKUIDe
         let currentHost = normalizedHTTPHost(from: webView.url ?? URL(string: tab.urlString))
 
         if tab.isTranslated && !isAuto {
-            webView.evaluateJavaScript(TranslatorService.toggleOriginalJS()) { [weak self, weak tab] _, _ in
+            webView.evaluateJavaScript(TranslatorService.toggleOriginalJS(), in: nil, in: .defaultClient) { [weak self, weak tab] _ in
                 Task { @MainActor in
                     tab?.isTranslated = false
                     if let currentHost {
@@ -1558,7 +1597,7 @@ final class TabManager: NSObject, ObservableObject, WKNavigationDelegate, WKUIDe
         }
 
         if let prevLang = tab.lastTranslatedTargetLang, prevLang != targetLang {
-            webView.evaluateJavaScript(TranslatorService.resetTranslationCacheJS) { [weak self] _, _ in
+            webView.evaluateJavaScript(TranslatorService.resetTranslationCacheJS, in: nil, in: .defaultClient) { [weak self] _ in
                 Task { @MainActor in
                     tab.lastTranslatedTargetLang = nil
                     tab.isTranslated = false
@@ -1575,9 +1614,9 @@ final class TabManager: NSObject, ObservableObject, WKNavigationDelegate, WKUIDe
         if !isAuto {
             showToast(L10n.t("正在翻译网页...", "Translating page..."))
         }
-        webView.evaluateJavaScript(TranslatorService.collectNodesJS) { [weak self, weak tab, weak webView] result, _ in
+        webView.evaluateJavaScript(TranslatorService.collectNodesJS, in: nil, in: .defaultClient) { [weak self, weak tab, weak webView] result in
             guard let self, let tab, let webView else { return }
-            guard let dict = result as? [String: Any] else {
+            guard case .success(let rawRes) = result, let dict = rawRes as? [String: Any] else {
                 if !isAuto {
                     Task { @MainActor in
                         self.showToast(L10n.t("未检测到可翻译正文", "No translatable text found"))
@@ -1613,9 +1652,9 @@ final class TabManager: NSObject, ObservableObject, WKNavigationDelegate, WKUIDe
                 }
                 let applyJS = TranslatorService.applyTranslationsJS(translated)
                 await MainActor.run {
-                    webView.evaluateJavaScript(applyJS) { _, err in
+                    webView.evaluateJavaScript(applyJS, in: nil, in: .defaultClient) { res in
                         Task { @MainActor in
-                            if err == nil {
+                            if case .success = res {
                                 tab.isTranslated = true
                                 tab.lastTranslatedTargetLang = targetLang
                                 if isAuto {
@@ -1791,7 +1830,7 @@ final class TabManager: NSObject, ObservableObject, WKNavigationDelegate, WKUIDe
                 guard ok else { return }
                 Task { @MainActor in
                     guard let webView = self?.activeTab?.webView else { return }
-                    webView.evaluateJavaScript(MediaSnifferScripts.autofillJS(username: entry.username, password: entry.password), completionHandler: nil)
+                    webView.evaluateJavaScript(MediaSnifferScripts.autofillJS(username: entry.username, password: entry.password), in: nil, in: .defaultClient, completionHandler: nil)
                     self?.activeTab?.showAutofillBar = false
                 }
             }
@@ -1973,6 +2012,26 @@ final class TabManager: NSObject, ObservableObject, WKNavigationDelegate, WKUIDe
             return
         }
         if isMain {
+            let method = (navigationAction.request.httpMethod ?? "GET").uppercased()
+            let navType = navigationAction.navigationType
+            if stripTrackingParams,
+               method == "GET",
+               (navType == .linkActivated || navType == .other),
+               !ProfileFingerprintBypass.isBypassURL(url) {
+                let cleaned = cleanTrackingParamsIfEnabled(url)
+                if cleaned.absoluteString != url.absoluteString,
+                   cleaned.absoluteString != tab?.lastCleanedRedirectURL {
+                    tab?.lastCleanedRedirectURL = cleaned.absoluteString
+                    let profiles = syncEngine?.profiles ?? [.defaultProfile]
+                    let profile = profiles.first(where: { $0.id == tab?.profileId }) ?? .defaultProfile
+                    decisionHandler(.cancel, preferences)
+                    webView.load(makeNavigationRequest(for: cleaned, profile: profile))
+                    return
+                }
+            }
+            if url.absoluteString != tab?.lastCleanedRedirectURL {
+                tab?.lastCleanedRedirectURL = nil
+            }
             applyWebDarkAppearance(to: webView, url: url)
             if let tab, !tab.isDesktopMode {
                 let profiles = syncEngine?.profiles ?? [.defaultProfile]
@@ -2207,9 +2266,13 @@ final class TabManager: NSObject, ObservableObject, WKNavigationDelegate, WKUIDe
         let profile = (syncEngine?.profiles ?? [.defaultProfile]).first(where: { $0.id == tabs.first(where: { $0.webView === webView })?.profileId }) ?? .defaultProfile
         let jumpShieldOn = blockRogueAppJumps && profile.fingerprint.blockTrackers && !isHostAppJumpWhitelisted(webView.url)
         webView.evaluateJavaScript(
-            "window.__prismSetWebDark && window.__prismSetWebDark(\(enabled ? "true" : "false")); window.__prismSampleTopColor && window.__prismSampleTopColor(true); window.__prismSetAppJumpShield && window.__prismSetAppJumpShield(\(jumpShieldOn ? "true" : "false"));",
+            "window.__prismSetWebDark && window.__prismSetWebDark(\(enabled ? "true" : "false")); window.__prismSampleTopColor && window.__prismSampleTopColor(true);",
+            in: nil,
+            in: .defaultClient,
             completionHandler: nil
         )
+        let shieldCtrlJS = MediaSnifferScripts.controlEventDispatchJS(payloadJSON: "{\"appJumpShield\":\(jumpShieldOn ? "true" : "false")}")
+        webView.evaluateJavaScript(shieldCtrlJS, in: nil, in: .page, completionHandler: nil)
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
@@ -2223,7 +2286,7 @@ final class TabManager: NSObject, ObservableObject, WKNavigationDelegate, WKUIDe
             postLoadJS += " window.__prismScheduleSeek && window.__prismScheduleSeek(\(pendingSeek));"
             tab.pendingSeekSeconds = nil
         }
-        webView.evaluateJavaScript(postLoadJS, completionHandler: nil)
+        webView.evaluateJavaScript(postLoadJS, in: nil, in: .defaultClient, completionHandler: nil)
         syncWebViewState(webView)
         scheduleSessionSave()
         guard let tab = tabs.first(where: { $0.webView === webView }),
@@ -2261,8 +2324,9 @@ final class TabManager: NSObject, ObservableObject, WKNavigationDelegate, WKUIDe
                   (webView.url?.absoluteString ?? tab.urlString) == capturedURL else {
                 return
             }
-            webView.evaluateJavaScript(TranslatorService.detectPageLanguageJS) { [weak self, weak tab, weak webView] res, _ in
-                guard let dict = res as? [String: Any],
+            webView.evaluateJavaScript(TranslatorService.detectPageLanguageJS, in: nil, in: .defaultClient) { [weak self, weak tab, weak webView] res in
+                guard case .success(let rawRes) = res,
+                      let dict = rawRes as? [String: Any],
                       (dict["isLikelyEnglish"] as? Bool) == true else { return }
                 Task { @MainActor in
                     guard let self, let tab, let webView,
@@ -2462,7 +2526,7 @@ final class TabManager: NSObject, ObservableObject, WKNavigationDelegate, WKUIDe
                 }
                 if let pendingSeek = tab.pendingSeekSeconds, pendingSeek > 0 {
                     tab.pendingSeekSeconds = nil
-                    webView?.evaluateJavaScript("window.__prismScheduleSeek && window.__prismScheduleSeek(\(pendingSeek));", completionHandler: nil)
+                    webView?.evaluateJavaScript("window.__prismScheduleSeek && window.__prismScheduleSeek(\(pendingSeek));", in: nil, in: .defaultClient, completionHandler: nil)
                 }
                 let host = URL(string: tab.urlString)?.host ?? "Prism"
                 BackgroundMediaController.shared.updateNowPlaying(
@@ -2775,6 +2839,7 @@ private enum WebDarkModeScripts {
 
         return """
         (function() {
+          \(ProfileFingerprintBypass.jsBypassCheckSnippet)
           if (window.__prismWebDarkStartInstalled) return;
           window.__prismWebDarkStartInstalled = true;
 
@@ -2862,6 +2927,7 @@ private enum WebDarkModeScripts {
     static func documentEndSource() -> String {
         return """
         (function() {
+          \(ProfileFingerprintBypass.jsBypassCheckSnippet)
           if (window.__prismWebDarkEndInstalled) return;
           window.__prismWebDarkEndInstalled = true;
 

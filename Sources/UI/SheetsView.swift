@@ -626,12 +626,18 @@ struct AccountSheetView: View {
                         }
                     }
 
-                    Section(L10n.t("同步作用域", "Scopes")) {
+                    Section {
                         Toggle(L10n.t("密码库", "Passwords"), isOn: $syncEngine.scopes.passwords)
                         Toggle(L10n.t("书签", "Bookmarks"), isOn: $syncEngine.scopes.bookmarks)
                         Toggle(L10n.t("首页快捷方式", "Home Shortcuts"), isOn: $syncEngine.scopes.home_shortcuts)
                         Toggle(L10n.t("历史记录", "History"), isOn: $syncEngine.scopes.history)
-                        Toggle(L10n.t("隔离身份配置", "Profiles"), isOn: $syncEngine.scopes.profiles)
+                        Toggle(L10n.t("通用设置", "General Settings"), isOn: $syncEngine.scopes.settings)
+                        Toggle(L10n.t("油猴脚本", "Userscripts"), isOn: $syncEngine.scopes.userscripts)
+                        Toggle(L10n.t("侧边栏插件", "Sidebar Plugins"), isOn: $syncEngine.scopes.plugins)
+                    } header: {
+                        Text(L10n.t("同步作用域", "Scopes"))
+                    } footer: {
+                        Text(L10n.t("身份配置仅保存在本机，不与桌面端同步。", "Profiles are kept locally on this device and are not synced with Desktop."))
                     }
 
                     Section {

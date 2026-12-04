@@ -231,7 +231,7 @@ final class SmartOmniboxEngine: ObservableObject {
         if q.isEmpty {
             var tabEntries: [OmniboxCandidateEntry] = []
             for t in tabs where !t.isNewTab && t.id != activeId {
-                let k = Self.normalizeKey(t.urlString)
+                let k = Self.siteDedupKey(t.urlString)
                 if seen.contains(k) { continue }
                 seen.insert(k)
                 let host = Self.hostOnly(t.urlString)
@@ -250,7 +250,7 @@ final class SmartOmniboxEngine: ObservableObject {
             }
             var libEntries: [OmniboxCandidateEntry] = []
             for h in history {
-                let k = Self.normalizeKey(h.url)
+                let k = Self.siteDedupKey(h.url)
                 if seen.contains(k) { continue }
                 seen.insert(k)
                 let host = Self.hostOnly(h.url)
@@ -269,7 +269,7 @@ final class SmartOmniboxEngine: ObservableObject {
             }
             for bm in bookmarks where bm.type != "folder" {
                 if libEntries.count >= 10 { break }
-                let k = Self.normalizeKey(bm.url)
+                let k = Self.siteDedupKey(bm.url)
                 if seen.contains(k) { continue }
                 seen.insert(k)
                 let host = Self.hostOnly(bm.url)
@@ -446,7 +446,7 @@ final class SmartOmniboxEngine: ObservableObject {
                     visitedAt: best.visitedAt,
                     accentHex: best.accentHex
                 )
-                seen.insert(Self.normalizeKey(cleanRootURL))
+                seen.insert(Self.siteDedupKey(cleanRootURL))
             } else {
                 topHit = OmniboxCandidateEntry(
                     id: "top-\(best.id)",
@@ -459,14 +459,14 @@ final class SmartOmniboxEngine: ObservableObject {
                     visitedAt: best.visitedAt,
                     accentHex: best.accentHex
                 )
-                seen.insert(Self.normalizeKey(best.url))
+                seen.insert(Self.siteDedupKey(best.url))
             }
         }
 
         var outTabs: [OmniboxCandidateEntry] = []
         for t in tabMatches where t.tabId != activeId {
-            let k = Self.normalizeKey(t.url)
-            if seen.contains(k) && topHit?.title.lowercased() == t.title.lowercased() { continue }
+            let k = Self.siteDedupKey(t.url)
+            if seen.contains(k) { continue }
             outTabs.append(t)
             seen.insert(k)
             if outTabs.count >= 2 { break }
@@ -474,7 +474,7 @@ final class SmartOmniboxEngine: ObservableObject {
 
         var outLib: [OmniboxCandidateEntry] = []
         for item in scoredSites {
-            let k = Self.normalizeKey(item.url)
+            let k = Self.siteDedupKey(item.url)
             if seen.contains(k) { continue }
             seen.insert(k)
             outLib.append(item)
@@ -540,6 +540,18 @@ final class SmartOmniboxEngine: ObservableObject {
     }
 
     // MARK: - String URL Helpers
+
+    static func siteDedupKey(_ raw: String) -> String {
+        var host = hostOnly(raw)
+        if host.hasPrefix("m.") {
+            let stripped = String(host.dropFirst(2))
+            if stripped.contains(".") { host = stripped }
+        } else if host.hasPrefix("mobile.") {
+            let stripped = String(host.dropFirst(7))
+            if stripped.contains(".") { host = stripped }
+        }
+        return host.isEmpty ? normalizeKey(raw) : host
+    }
 
     static func normalizeKey(_ raw: String) -> String {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)

@@ -80,7 +80,28 @@ final class SyncEngine: ObservableObject {
     @Published var profiles: [BrowserProfile] = [.defaultProfile]
     @Published var userscripts: [UserscriptItem] = []
     @Published var sidebarPlugins: [SidebarPluginItem] = []
-    @Published var scopes: SyncScopeToggles = SyncScopeToggles()
+    @Published var scopes: SyncScopeToggles = SyncEngine.loadPersistedScopes() {
+        didSet {
+            if scopes.profiles {
+                scopes.profiles = false
+                return
+            }
+            if let data = try? JSONEncoder().encode(scopes) {
+                UserDefaults.standard.set(data, forKey: Self.syncScopesDefaultsKey)
+            }
+        }
+    }
+
+    private static let syncScopesDefaultsKey = "prism.syncScopes.v1"
+
+    private static func loadPersistedScopes() -> SyncScopeToggles {
+        if let data = UserDefaults.standard.data(forKey: syncScopesDefaultsKey),
+           var decoded = try? JSONDecoder().decode(SyncScopeToggles.self, from: data) {
+            decoded.profiles = false
+            return decoded
+        }
+        return SyncScopeToggles()
+    }
 
     private var token: String?
     private var kdfSalt: String?
@@ -547,7 +568,7 @@ final class SyncEngine: ObservableObject {
                 encKeyB64: newDerived.encKey.base64EncodedString()
             )
             applyAuthenticatedSession(session, encKey: newDerived.encKey)
-            dirtyScopes.formUnion(["passwords", "bookmarks", "home_shortcuts", "profiles", "settings"])
+            dirtyScopes.formUnion(["passwords", "bookmarks", "home_shortcuts", "settings"])
             await syncNow(forceFullPull: true)
             return true
         } catch {
@@ -739,7 +760,6 @@ final class SyncEngine: ObservableObject {
         keep.insert("settings|settings:portable")
         for bm in bookmarks { keep.insert("bookmarks|\(Self.bookmarkSyncIdStatic(bm))") }
         for pw in passwords { keep.insert("passwords|password:\(pw.id)") }
-        for prof in profiles { keep.insert("profiles|profile:\(prof.id)") }
         for us in userscripts { keep.insert("userscripts|userscript:\(us.id)") }
         for pl in sidebarPlugins { keep.insert("plugins|plugin:\(pl.id)") }
         for h in history.prefix(500) { keep.insert("history|\(Self.historySyncIdStatic(url: h.url))") }
@@ -814,18 +834,9 @@ final class SyncEngine: ObservableObject {
                         batch.syncedHashes["home_shortcuts|home:config"] = h
                     }
                 }
-            case "profiles" where scopes.profiles:
-                if item.deleted {
-                    let rawId = item.itemId.hasPrefix("profile:")
-                        ? String(item.itemId.dropFirst("profile:".count))
-                        : item.itemId
-                    batch.deletedProfileRawIds.append(rawId)
-                } else if let prof = try? CryptoVault.decryptJSON(BrowserProfile.self, encKey: encKey, ivB64: item.iv, ciphertextB64: item.ciphertext, tagB64: item.tag) {
-                    batch.upsertedProfiles.append(prof)
-                    if let h = contentHash(prof) {
-                        batch.syncedHashes["profiles|profile:\(prof.id)"] = h
-                    }
-                }
+            case "profiles":
+                // Profiles are strictly local to iOS and never synced with Desktop.
+                break
             case "history" where scopes.history:
                 if item.deleted {
                     batch.deletedHistoryItems.append((item.itemId, item.updatedAt))
@@ -885,7 +896,12 @@ final class SyncEngine: ObservableObject {
     }
 
     private func applyDecryptedPullBatch(_ batch: DecryptedPullBatch) {
-        var bmMap = Dictionary(uniqueKeysWithValues: bookmarks.map { (bookmarkSyncId($0), $0) })
+        var bmMap = Dictionary(
+            bookmarks.map { (bookmarkSyncId($0), $0) },
+            uniquingKeysWith: { old, new in
+                (new.updatedAt ?? new.createdAt) >= (old.updatedAt ?? old.createdAt) ? new : old
+            }
+        )
         var bmChanged = false
         for delId in batch.deletedBookmarkIds {
             if bmMap.removeValue(forKey: delId) != nil { bmChanged = true }
@@ -900,7 +916,12 @@ final class SyncEngine: ObservableObject {
             }
         }
 
-        var pwMap = Dictionary(uniqueKeysWithValues: passwords.map { ($0.id, $0) })
+        var pwMap = Dictionary(
+            passwords.map { ($0.id, $0) },
+            uniquingKeysWith: { old, new in
+                new.updatedAt >= old.updatedAt ? new : old
+            }
+        )
         var pwChanged = false
         for rawId in batch.deletedPasswordRawIds {
             if pwMap.removeValue(forKey: rawId) != nil { pwChanged = true }
@@ -922,20 +943,12 @@ final class SyncEngine: ObservableObject {
             homeConfig = remoteHome
         }
 
-        var profMap = Dictionary(uniqueKeysWithValues: profiles.map { ($0.id, $0) })
-        var profChanged = false
-        for rawId in batch.deletedProfileRawIds {
-            if rawId != "default", profMap.removeValue(forKey: rawId) != nil {
-                profChanged = true
+        var histMap = Dictionary(
+            history.map { ($0.url, $0) },
+            uniquingKeysWith: { old, new in
+                new.visitedAt >= old.visitedAt ? new : old
             }
-            lastPushedHashes.removeValue(forKey: "profiles|profile:\(rawId)")
-        }
-        for prof in batch.upsertedProfiles {
-            profMap[prof.id] = prof
-            profChanged = true
-        }
-
-        var histMap = Dictionary(uniqueKeysWithValues: history.map { ($0.url, $0) })
+        )
         var histChanged = false
         for del in batch.deletedHistoryItems {
             for (u, h) in histMap where historySyncId(url: u) == del.itemId && del.updatedAt >= h.visitedAt {
@@ -967,7 +980,12 @@ final class SyncEngine: ObservableObject {
             lastPushedHashes[k] = v
         }
 
-        var usMap = Dictionary(uniqueKeysWithValues: userscripts.map { ($0.id, $0) })
+        var usMap = Dictionary(
+            userscripts.map { ($0.id, $0) },
+            uniquingKeysWith: { old, new in
+                new.updatedAt >= old.updatedAt ? new : old
+            }
+        )
         var usChanged = false
         for rawId in batch.deletedUserscriptRawIds {
             if usMap.removeValue(forKey: rawId) != nil {
@@ -993,16 +1011,17 @@ final class SyncEngine: ObservableObject {
         if histChanged {
             history = histMap.values.sorted { $0.visitedAt > $1.visitedAt }
         }
-        if profChanged {
-            profiles = profMap.values.sorted { $0.createdAt < $1.createdAt }
-            onProfilesChanged?()
-        }
         if usChanged {
             userscripts = usMap.values.sorted { $0.updatedAt > $1.updatedAt }
             onUserscriptsChanged?()
         }
 
-        var plMap = Dictionary(uniqueKeysWithValues: sidebarPlugins.map { ($0.id, $0) })
+        var plMap = Dictionary(
+            sidebarPlugins.map { ($0.id, $0) },
+            uniquingKeysWith: { old, new in
+                new.updatedAt >= old.updatedAt ? new : old
+            }
+        )
         var plChanged = false
         for rawId in batch.deletedPluginRawIds {
             if plMap.removeValue(forKey: rawId) != nil {
@@ -1127,7 +1146,7 @@ final class SyncEngine: ObservableObject {
                     switch tomb.scope {
                     case "bookmarks": return scopes.bookmarks
                     case "passwords": return scopes.passwords
-                    case "profiles": return scopes.profiles
+                    case "profiles": return false
                     case "history": return scopes.history
                     case "userscripts": return scopes.userscripts
                     case "plugins": return scopes.plugins
@@ -1140,18 +1159,6 @@ final class SyncEngine: ObservableObject {
                 }
                 out.append(SyncItemPayload(scope: tomb.scope, itemId: tomb.itemId, iv: env.iv, ciphertext: env.ciphertext, tag: env.tag, deleted: true, updatedAt: tomb.updatedAt))
                 deletedKeys.insert("\(tomb.scope)|\(tomb.itemId)")
-            }
-        }
-        if targetScopes.contains("profiles") && scopes.profiles {
-            for prof in profiles {
-                let itemId = "profile:\(prof.id)"
-                let hashKey = "profiles|\(itemId)"
-                let h = contentHash(prof)
-                if let h, lastPushedHashes[hashKey] == h { continue }
-                if let env = try? CryptoVault.encryptJSON(prof, encKey: encKey) {
-                    out.append(SyncItemPayload(scope: "profiles", itemId: itemId, iv: env.iv, ciphertext: env.ciphertext, tag: env.tag, deleted: false, updatedAt: nowMs))
-                    if let h { updatedHashes[hashKey] = h }
-                }
             }
         }
         if targetScopes.contains("settings") && scopes.settings {
@@ -1203,28 +1210,20 @@ final class SyncEngine: ObservableObject {
     }
 
     func upsertProfile(_ profile: BrowserProfile) {
-        let syncId = "profile:\(profile.id)"
         if let idx = profiles.firstIndex(where: { $0.id == profile.id }) {
             profiles[idx] = profile
         } else {
             profiles.append(profile)
         }
-        pendingTombstones.removeAll { $0.scope == "profiles" && $0.itemId == syncId }
         onProfilesChanged?()
         saveLocalCache()
-        notifyScopeDirty("profiles")
     }
 
     func deleteProfile(id: String) {
         guard id != "default" else { return }
-        let nowMs = Date().timeIntervalSince1970 * 1000
-        let syncId = "profile:\(id)"
         profiles.removeAll { $0.id == id }
-        pendingTombstones.removeAll { $0.scope == "profiles" && $0.itemId == syncId }
-        pendingTombstones.append(SyncTombstone(scope: "profiles", itemId: syncId, updatedAt: nowMs))
         onProfilesChanged?()
         saveLocalCache()
-        notifyScopeDirty("profiles")
     }
 
     func markBookmarkChanged(_ bm: BookmarkItem) {
@@ -1498,11 +1497,19 @@ final class SyncEngine: ObservableObject {
         self.history = snap.history
         self.homeConfig = snap.homeConfig
         if !snap.profiles.isEmpty {
-            self.profiles = snap.profiles
+            var seenIds = Set<String>()
+            var deduped: [BrowserProfile] = []
+            for p in snap.profiles where seenIds.insert(p.id).inserted {
+                deduped.append(p)
+            }
+            if !seenIds.contains("default") {
+                deduped.insert(.defaultProfile, at: 0)
+            }
+            self.profiles = deduped
         }
         self.userscripts = snap.userscripts ?? []
         self.sidebarPlugins = snap.sidebarPlugins ?? []
-        self.pendingTombstones = snap.pendingTombstones ?? []
-        self.lastPushedHashes = snap.lastPushedHashes ?? [:]
+        self.pendingTombstones = (snap.pendingTombstones ?? []).filter { $0.scope != "profiles" }
+        self.lastPushedHashes = (snap.lastPushedHashes ?? [:]).filter { !$0.key.hasPrefix("profiles|") }
     }
 }

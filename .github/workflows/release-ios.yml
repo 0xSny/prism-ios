@@ -13,8 +13,8 @@ jobs:
   build-ios:
     runs-on: macos-15-intel
     env:
-      APP_VERSION: "1.2.2"
-      BUILD_NUMBER: "1202"
+      APP_VERSION: "1.2.3"
+      BUILD_NUMBER: "1203"
       BUNDLE_ID: "com.zzaoo.prism.mobile"
     steps:
       - name: Checkout repository
@@ -86,7 +86,7 @@ jobs:
                     "size": ${IPA_SIZE},
                     "minOSVersion": "17.0",
                     "downloadURL": "https://prism.zzaoo.com/releases/Prism-${APP_VERSION}.ipa",
-                    "localizedDescription": "v${APP_VERSION}：修复隔离身份偶发切回默认身份问题与冷启动时序、全面加固 WebKit 时区伪装（Date 全方法/无 new 调用/同源 iframe 防泄露），并补齐后台自动按代理出口 IP 对齐时区与语言。"
+                    "localizedDescription": "v${APP_VERSION}：隔离身份改为仅本机保存（不与桌面端同步）、Omnibox 候选项背景高斯模糊与同站点去重、收口主世界 __prism* 全局属性与桥接至隔离世界、修复 DevTools 控制台捕获、强化 Google Auth / Gemini 绕过及网页内链接追踪参数清理。"
                   }
                 ]
               }
@@ -111,11 +111,11 @@ jobs:
           tag_name: v${{ env.APP_VERSION }}
           name: Prism v${{ env.APP_VERSION }} (Unsigned IPA)
           body: |
-            Prism v${APP_VERSION} 无签名原生 `.ipa` 与 AltStore / ESign / OmniSign / Feather 软件源。
-            - 修复：隔离身份偶发切回默认身份的问题（冷启动时序、会话持久化、SwiftUI WebView 重绑及空白页保留原身份）。
-            - 加固：WebKit 时区伪装全面覆盖 Date 本地 getter、无 new 的 Date() 调用及同源动态 iframe 防泄露。
-            - 新增：后台自动按代理出口 IP 对齐时区与语言（切身份 / 切节点回前台自动校验，代理变更即作废旧缓存）。
-            - 包含 v1.2.1 全部特性：无痕隐私标签页、英文网页自动翻译、应用内更新检测、导出 PDF / 整页长截图、增强型错误诊断页。
+            Prism v${{ env.APP_VERSION }} 无签名原生 `.ipa` 与 AltStore / ESign / OmniSign / Feather 软件源。
+            - 隐私/本地化：隔离身份配置改为仅本机独立保存，不再与桌面端同步，并完善同步作用域开关与持久化。
+            - 体验优化：Omnibox 搜索浮层新增 `.regularMaterial` 高斯模糊背景，候选项按站点严格去重（含 `m.` / `mobile.` 子域合并）同一网站只显示 1 条。
+            - 隐身加固：收口公网主世界 `window.__prism*` 与桥接句柄，迁入 `.defaultClient` 隔离世界；统一油猴/插件/深色模式/防强跳对 Google Auth 与 Gemini 的硬绕过。
+            - 稳定性修复：修复 DevTools `console.*` 日志捕获死代码、修复云同步 `Dictionary(uniqueKeysWithValues:)` 重复键闪退风险、补齐网页内点击链接的追踪参数自动清理。
             - 无受限权限（No restricted entitlements），完整实心 AppIcon，个人证书 / 自签工具直接安装。
             - 官方自签源 URL：`https://prism.zzaoo.com/ios/repo.json`
           files: |

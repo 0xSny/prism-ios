@@ -6,19 +6,155 @@ import UIKit
 import WebKit
 
 enum MediaSnifferScripts {
-    static let injectScriptSource = """
-    (function() {
-      const __installedDocs = new WeakSet();
-      if (__installedDocs.has(document)) return;
-      __installedDocs.add(document);
+    private static let runtimeToken = String(UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(12))
+    static let messageEventName = "p_m_\(runtimeToken)"
+    static let controlEventName = "p_c_\(runtimeToken)"
+    static let hookGuardSymbolKey = "p_g_\(runtimeToken)"
+    static let shieldGuardSymbolKey = "p_s_\(runtimeToken)"
+    static let imeGuardSymbolKey = "p_i_\(runtimeToken)"
 
+    static func controlEventDispatchJS(payloadJSON: String) -> String {
+        let evJson = (try? JSONEncoder().encode(controlEventName)).flatMap { String(data: $0, encoding: .utf8) } ?? "\"\(controlEventName)\""
+        let detailJson = (try? JSONEncoder().encode(payloadJSON)).flatMap { String(data: $0, encoding: .utf8) } ?? "\"{}\""
+        return "document.dispatchEvent(new CustomEvent(\(evJson), { detail: \(detailJson) }));"
+    }
+
+    static func mainWorldHookScriptSource(initialDevToolsEnabled: Bool) -> String {
+        let initialBool = initialDevToolsEnabled ? "true" : "false"
+        return """
+        (function() {
+          \(ProfileFingerprintBypass.jsBypassCheckSnippet)
+          const __guardSym = Symbol.for('\(hookGuardSymbolKey)');
+          if (document[__guardSym]) return;
+          try {
+            Object.defineProperty(document, __guardSym, { value: 1, enumerable: false, configurable: false });
+          } catch (_) {
+            document[__guardSym] = 1;
+          }
+
+          const __msgEvent = '\(messageEventName)';
+          const __ctrlEvent = '\(controlEventName)';
+          let devToolsEnabled = \(initialBool);
+
+          document.addEventListener(__ctrlEvent, (e) => {
+            try {
+              const raw = e && e.detail;
+              if (typeof raw !== 'string') return;
+              const msg = JSON.parse(raw);
+              if (msg && typeof msg.devTools === 'boolean') {
+                devToolsEnabled = msg.devTools;
+              }
+            } catch (_) {}
+          }, true);
+
+          const post = (type, payload) => {
+            try {
+              document.dispatchEvent(new CustomEvent(__msgEvent, {
+                detail: JSON.stringify({ type, payload })
+              }));
+            } catch (_) {}
+          };
+
+          const mediaExtRegex = /\\.(mp4|m3u8|webm|mov|m4v|mp3|m4a)(\\?|#|$)/i;
+          const reportedMedia = new Set();
+          const reportMedia = (rawUrl) => {
+            if (!rawUrl || typeof rawUrl !== 'string') return;
+            if (!mediaExtRegex.test(rawUrl)) return;
+            let abs = rawUrl;
+            try { abs = new URL(rawUrl, location.href).href; } catch (_) {}
+            if (!/^https?:/i.test(abs)) return;
+            const m = abs.match(mediaExtRegex);
+            if (!m || reportedMedia.has(abs)) return;
+            reportedMedia.add(abs);
+            post('media', { url: abs, ext: m[1].toLowerCase(), title: document.title || location.hostname });
+          };
+
+          // Console Capture -> Mobile DevTools (fast path when DevTools closed)
+          ['log', 'warn', 'error', 'info'].forEach((lvl) => {
+            const orig = console[lvl];
+            if (typeof orig !== 'function') return;
+            console[lvl] = function(...args) {
+              if (devToolsEnabled) {
+                try {
+                  const msg = args.map((a) => {
+                    if (typeof a === 'string') return a;
+                    try { return JSON.stringify(a); } catch (_) { return String(a); }
+                  }).join(' ');
+                  post('console', { level: lvl, message: msg.slice(0, 600) });
+                } catch (_) {}
+              }
+              return orig.apply(console, args);
+            };
+          });
+          window.addEventListener('error', (e) => {
+            if (devToolsEnabled) {
+              post('console', { level: 'error', message: (e.message || 'Script error').slice(0, 600) });
+            }
+          });
+
+          // Fetch / XHR Hook -> Media Sniffer + Network DevTools on demand (WeakMap metadata, zero XHR property pollution)
+          const origFetch = window.fetch;
+          if (typeof origFetch === 'function') {
+            window.fetch = function(input, init) {
+              const url = typeof input === 'string' ? input : (input && input.url ? input.url : '');
+              reportMedia(url);
+              if (!devToolsEnabled) {
+                return origFetch.apply(this, arguments);
+              }
+              const start = performance.now();
+              const method = (init && init.method) ? String(init.method).toUpperCase() : 'GET';
+              return origFetch.apply(this, arguments).then((res) => {
+                post('network', { method, url, status: res.status || 200, durationMs: Math.round(performance.now() - start) });
+                return res;
+              }).catch((err) => {
+                post('network', { method, url, status: 0, durationMs: Math.round(performance.now() - start) });
+                throw err;
+              });
+            };
+          }
+
+          const xhrMeta = new WeakMap();
+          const origOpen = XMLHttpRequest.prototype.open;
+          const origSend = XMLHttpRequest.prototype.send;
+          XMLHttpRequest.prototype.open = function(method, url) {
+            const safeUrl = url ? String(url) : '';
+            reportMedia(safeUrl);
+            xhrMeta.set(this, { url: safeUrl, method: (method ? String(method) : 'GET').toUpperCase() });
+            return origOpen.apply(this, arguments);
+          };
+          XMLHttpRequest.prototype.send = function() {
+            if (devToolsEnabled) {
+              const meta = xhrMeta.get(this) || { url: '', method: 'GET' };
+              const start = performance.now();
+              this.addEventListener('loadend', () => {
+                post('network', { method: meta.method, url: meta.url, status: this.status || 0, durationMs: Math.round(performance.now() - start) });
+              }, { once: true });
+            }
+            return origSend.apply(this, arguments);
+          };
+        })();
+        """
+    }
+
+    static let isolatedBridgeScriptSource = """
+    (function() {
+      const __msgEvent = '\(messageEventName)';
       const post = (type, payload) => {
         try {
           window.webkit.messageHandlers.prismBridge.postMessage({ type, payload });
         } catch (e) {}
       };
 
-      let __devToolsEnabled = false;
+      document.addEventListener(__msgEvent, (e) => {
+        try {
+          const raw = e && e.detail;
+          if (typeof raw !== 'string') return;
+          const msg = JSON.parse(raw);
+          if (msg && typeof msg.type === 'string' && msg.payload && typeof msg.payload === 'object') {
+            post(msg.type, msg.payload);
+          }
+        } catch (_) {}
+      }, true);
 
       const mediaExtRegex = /\\.(mp4|m3u8|webm|mov|m4v|mp3|m4a)(\\?|#|$)/i;
       const reportedMedia = new Set();
@@ -32,67 +168,6 @@ enum MediaSnifferScripts {
         if (!m || reportedMedia.has(abs)) return;
         reportedMedia.add(abs);
         post('media', { url: abs, ext: m[1].toLowerCase(), title: document.title || location.hostname });
-      };
-
-      // Console Capture -> Mobile DevTools (zero-overhead fast path when DevTools closed)
-      ['log', 'warn', 'error', 'info'].forEach((lvl) => {
-        const orig = console[lvl];
-        console[lvl] = function(...args) {
-          if (__devToolsEnabled) {
-            try {
-              const msg = args.map((a) => {
-                if (typeof a === 'string') return a;
-                try { return JSON.stringify(a); } catch (e) { return String(a); }
-              }).join(' ');
-              post('console', { level: lvl, message: msg.slice(0, 600) });
-            } catch (e) {}
-          }
-          return orig.apply(console, args);
-        };
-      });
-      window.addEventListener('error', (e) => {
-        if (window.__prismDevToolsEnabled) {
-          post('console', { level: 'error', message: (e.message || 'Script error').slice(0, 600) });
-        }
-      });
-
-      // Fetch / XHR Hook -> Media Sniffer (fast regex check) + Network DevTools on demand
-      const origFetch = window.fetch;
-      window.fetch = function(input, init) {
-        const url = typeof input === 'string' ? input : (input && input.url ? input.url : '');
-        reportMedia(url);
-        if (!window.__prismDevToolsEnabled) {
-          return origFetch.apply(this, arguments);
-        }
-        const start = performance.now();
-        const method = (init && init.method) ? init.method.toUpperCase() : 'GET';
-        return origFetch.apply(this, arguments).then((res) => {
-          post('network', { method, url, status: res.status || 200, durationMs: Math.round(performance.now() - start) });
-          return res;
-        }).catch((err) => {
-          post('network', { method, url, status: 0, durationMs: Math.round(performance.now() - start) });
-          throw err;
-        });
-      };
-
-      const origOpen = XMLHttpRequest.prototype.open;
-      const origSend = XMLHttpRequest.prototype.send;
-      XMLHttpRequest.prototype.open = function(method, url) {
-        this.__prismUrl = url || '';
-        reportMedia(this.__prismUrl);
-        if (window.__prismDevToolsEnabled) {
-          this.__prismMethod = (method || 'GET').toUpperCase();
-        }
-        return origOpen.apply(this, arguments);
-      };
-      XMLHttpRequest.prototype.send = function() {
-        if (window.__prismDevToolsEnabled) {
-          const start = performance.now();
-          this.addEventListener('loadend', () => {
-            post('network', { method: this.__prismMethod || 'GET', url: this.__prismUrl || '', status: this.status || 0, durationMs: Math.round(performance.now() - start) });
-          }, { once: true });
-        }
-        return origSend.apply(this, arguments);
       };
 
       // O(1) Live video tracking — only emit when video state changes or playing progress advances
@@ -138,7 +213,7 @@ enum MediaSnifferScripts {
         }
       }, 2000);
 
-      // Video Controls API exposed to Swift
+      // Isolated Video Controls API (invisible to public .page world)
       window.__prismVideoControl = function(cmd, val) {
         const vids = document.getElementsByTagName('video');
         let v = vids[0];
@@ -213,24 +288,20 @@ enum MediaSnifferScripts {
         attempt();
       };
 
-      // Bulletproof Password field focus, input tracking & capture (eye-toggle & multi-step friendly)
+      // Password field focus, input tracking & capture in isolated world (zero public storage footprint)
       const knownPwInputs = new WeakSet();
       let sawPasswordActivity = false;
       let liveCred = { origin: location.origin, username: '', password: '', updatedAt: 0 };
+      let rememberedUser = { u: '', t: 0 };
 
       const readSavedUser = () => {
-        try {
-          const raw = sessionStorage.getItem('__prism_last_user');
-          if (!raw) return '';
-          const parsed = JSON.parse(raw);
-          if (parsed && parsed.u && Date.now() - parsed.t < 180000) return String(parsed.u);
-        } catch (e) {}
+        if (rememberedUser.u && Date.now() - rememberedUser.t < 180000) return rememberedUser.u;
         return '';
       };
 
       const saveTempUser = (u) => {
         if (!u) return;
-        try { sessionStorage.setItem('__prism_last_user', JSON.stringify({ u, t: Date.now() })); } catch (e) {}
+        rememberedUser = { u: String(u), t: Date.now() };
       };
 
       const findVisibleUserNear = (anchor) => {
@@ -313,8 +384,14 @@ enum MediaSnifferScripts {
 
     static let imeCodeMirrorHealerSource = """
     (() => {
-      if (window.__prismImeHealerInstalled) return;
-      window.__prismImeHealerInstalled = true;
+      \(ProfileFingerprintBypass.jsBypassCheckSnippet)
+      const __imeSym = Symbol.for('\(imeGuardSymbolKey)');
+      if (document[__imeSym]) return;
+      try {
+        Object.defineProperty(document, __imeSym, { value: 1, enumerable: false, configurable: false });
+      } catch (_) {
+        document[__imeSym] = 1;
+      }
 
       const composingTargets = new WeakSet();
       const recentComposedTargets = new WeakSet();

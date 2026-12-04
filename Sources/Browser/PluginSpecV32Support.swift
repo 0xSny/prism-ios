@@ -163,6 +163,7 @@ final class PluginContentScriptEngine {
                 )
                 let wrapper = """
                 (() => {
+                  \(ProfileFingerprintBypass.jsBypassCheckSnippet)
                   const __matches = \(matchesJson);
                   const __excludes = \(excludesJson);
                   const __href = location.href;
@@ -224,7 +225,14 @@ final class PluginNetRulesEngine {
                 "url-filter": urlFilter?.isEmpty == false ? urlFilter! : ".*"
             ]
             if let domains = cond["domains"] as? [String], !domains.isEmpty {
-                trigger["if-domain"] = domains
+                let filtered = domains.filter { d in
+                    let low = d.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "*"))
+                    return !ProfileFingerprintBypass.bypassHosts.contains(low) && !low.hasPrefix("accounts.google.")
+                }
+                if filtered.isEmpty { continue }
+                trigger["if-domain"] = filtered
+            } else {
+                trigger["unless-domain"] = ProfileFingerprintBypass.bypassHosts.sorted().map { "*\($0)" }
             }
 
             switch actionType {

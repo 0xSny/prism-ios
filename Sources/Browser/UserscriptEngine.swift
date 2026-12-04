@@ -445,6 +445,9 @@ final class UserscriptRuntime {
         urlString: String
     ) -> [WKUserScript] {
         guard !scripts.isEmpty else { return [] }
+        if !urlString.isEmpty && ProfileFingerprintBypass.isBypassURL(URL(string: urlString)) {
+            return []
+        }
         UserscriptAssetCache.shared.prefetchAssets(for: scripts)
         var result: [WKUserScript] = []
 
@@ -503,6 +506,7 @@ final class UserscriptRuntime {
             return """
             (function() {
               'use strict';
+              \(ProfileFingerprintBypass.jsBypassCheckSnippet)
               const GM_info = \(infoJson);
               const unsafeWindow = window;
               const GM_addStyle = function(css) {
@@ -564,6 +568,7 @@ final class UserscriptRuntime {
         return """
         (function() {
           'use strict';
+          \(ProfileFingerprintBypass.jsBypassCheckSnippet)
           const __scriptId = \(scriptIdJson)[0];
           const __scriptName = \(scriptNameJson)[0];
           const __profileId = \(profileIdJson)[0];

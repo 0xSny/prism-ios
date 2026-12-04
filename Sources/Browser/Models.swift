@@ -290,7 +290,7 @@ struct SyncScopeToggles: Codable, Equatable, Sendable {
     var bookmarks: Bool = true
     var home_shortcuts: Bool = true
     var history: Bool = true
-    var profiles: Bool = true
+    var profiles: Bool = false
     var settings: Bool = true
     var userscripts: Bool = true
     var plugins: Bool = true
@@ -300,7 +300,7 @@ struct SyncScopeToggles: Codable, Equatable, Sendable {
         bookmarks: Bool = true,
         home_shortcuts: Bool = true,
         history: Bool = true,
-        profiles: Bool = true,
+        profiles: Bool = false,
         settings: Bool = true,
         userscripts: Bool = true,
         plugins: Bool = true
@@ -321,7 +321,7 @@ struct SyncScopeToggles: Codable, Equatable, Sendable {
         self.bookmarks = try c.decodeIfPresent(Bool.self, forKey: .bookmarks) ?? true
         self.home_shortcuts = try c.decodeIfPresent(Bool.self, forKey: .home_shortcuts) ?? true
         self.history = try c.decodeIfPresent(Bool.self, forKey: .history) ?? true
-        self.profiles = try c.decodeIfPresent(Bool.self, forKey: .profiles) ?? true
+        self.profiles = false
         self.settings = try c.decodeIfPresent(Bool.self, forKey: .settings) ?? true
         self.userscripts = try c.decodeIfPresent(Bool.self, forKey: .userscripts) ?? true
         self.plugins = try c.decodeIfPresent(Bool.self, forKey: .plugins) ?? true

@@ -122,12 +122,12 @@ private struct LiquidGlassBubbleModifier: ViewModifier {
         let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
         let fillColors: [Color] = isDark
             ? [
-                Color.white.opacity(isProminent ? 0.13 : 0.08),
-                Color.white.opacity(isProminent ? 0.05 : 0.03)
+                Color.white.opacity(isProminent ? 0.18 : 0.14),
+                Color.white.opacity(isProminent ? 0.09 : 0.07)
             ]
             : [
-                Color.white.opacity(isProminent ? 0.90 : 0.88),
-                Color.white.opacity(isProminent ? 0.76 : 0.70)
+                Color.white.opacity(isProminent ? 0.92 : 0.90),
+                Color.white.opacity(isProminent ? 0.80 : 0.76)
             ]
         let strokeColors: [Color] = isProminent
             ? (isDark
@@ -158,7 +158,7 @@ private struct LiquidGlassBubbleModifier: ViewModifier {
         content
             .background(
                 ZStack {
-                    shape.fill(.ultraThinMaterial)
+                    shape.fill(.thinMaterial)
                     shape.fill(
                         LinearGradient(
                             colors: fillColors,
@@ -315,22 +315,26 @@ struct OmniboxInlineOverlay: View {
         let preferGoKey = isExplicitURL || enterOpensTopHit || quickSite != nil
 
         return ZStack(alignment: .bottom) {
-            // Progressive Mist Scrim: Bright frosted white mist in Light Mode, soft vignette in Dark Mode
-            LinearGradient(
-                colors: isDark
-                    ? [
-                        Color.black.opacity(0.10),
-                        Color.black.opacity(0.24),
-                        Color.black.opacity(0.42)
-                    ]
-                    : [
-                        Color.white.opacity(0.22),
-                        Color.white.opacity(0.46),
-                        Color.white.opacity(0.72)
-                    ],
-                startPoint: .top,
-                endPoint: .bottom
-            )
+            // Frosted Gaussian Blur Backdrop: softens underlying page text so omnibox candidates remain crisp
+            ZStack {
+                Rectangle()
+                    .fill(.regularMaterial)
+                LinearGradient(
+                    colors: isDark
+                        ? [
+                            Color.black.opacity(0.18),
+                            Color.black.opacity(0.30),
+                            Color.black.opacity(0.44)
+                        ]
+                        : [
+                            Color.white.opacity(0.24),
+                            Color.white.opacity(0.38),
+                            Color.white.opacity(0.52)
+                        ],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+            }
             .ignoresSafeArea()
             .opacity(isDismissing ? 0 : 1)
             .onTapGesture { triggerSmoothClose { onDismiss() } }
@@ -1113,7 +1117,7 @@ struct OmniboxInlineOverlay: View {
               return count;
             })()
             """
-            let val = try? await wv.evaluateJavaScript(js)
+            let val = try? await wv.evaluateJavaScript(js, in: nil, in: .defaultClient)
             if !Task.isCancelled {
                 pageMatchCount = val as? Int
             }
