@@ -15,11 +15,11 @@ final class AppUpdateChecker: ObservableObject {
     @Published var lastCheckError: String?
 
     var currentVersion: String {
-        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.2.1"
+        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.2.2"
     }
 
     var currentBuildVersion: String {
-        Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "1201"
+        Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "1202"
     }
 
     func checkForUpdates(manual: Bool = false) async {

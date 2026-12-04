@@ -47,6 +47,7 @@ final class BrowserTab: ObservableObject, Identifiable {
     @Published var blockedAppJumpURL: URL?
     @Published var loadError: TabLoadError?
     @Published var snapshot: UIImage?
+    @Published var webViewRevision: Int = 0
 
     var videoSeconds: Double = 0
     var videoDuration: Double = 0
@@ -114,6 +115,7 @@ final class BrowserTab: ObservableObject, Identifiable {
             wv.removeFromSuperview()
         }
         webView = nil
+        webViewRevision += 1
         isLoading = false
         estimatedProgress = 0
         // Intentionally preserve snapshot, title, urlString, and isNewTab for zero-jank tab switcher preview & lazy wake
@@ -134,12 +136,20 @@ final class TabManager: NSObject, ObservableObject, WKNavigationDelegate, WKUIDe
     }
 
     @Published var tabs: [BrowserTab] = []
+    @Published var selectedProfileId: String = UserDefaults.standard.string(forKey: "prism.selectedProfileId") ?? "default" {
+        didSet {
+            UserDefaults.standard.set(selectedProfileId, forKey: "prism.selectedProfileId")
+        }
+    }
     @Published var activeTabId: UUID? {
         didSet {
             guard !isRestoringSession else { return }
             if let nextId = activeTabId, nextId != oldValue {
                 let targetTab = tabs.first(where: { $0.id == nextId })
                 targetTab?.lastActiveAt = Date().timeIntervalSince1970
+                if let pid = targetTab?.profileId, !pid.isEmpty, selectedProfileId != pid {
+                    selectedProfileId = pid
+                }
                 if nextId != skipAutoLazyLoadTabId {
                     loadLazyWebViewIfNeeded(for: targetTab)
                 }
@@ -255,6 +265,9 @@ final class TabManager: NSObject, ObservableObject, WKNavigationDelegate, WKUIDe
     @Published var activeTabMenuCommands: [UserscriptMenuCommand] = []
     private var menuCommandsByTabId: [String: [UserscriptMenuCommand]] = [:]
     private var autoTranslateDismissedHosts = Set<String>()
+    private var inFlightGeoProbeIds = Set<String>()
+    private var lastGeoProbeAttemptByProfile: [String: TimeInterval] = [:]
+    private var didBootstrapSession = false
     private var warmUpWebView: WKWebView?
     private var didWarmUpWebProcess = false
     private var cachedDarkStartScript: (sig: String, script: WKUserScript)?
@@ -385,6 +398,11 @@ final class TabManager: NSObject, ObservableObject, WKNavigationDelegate, WKUIDe
             name: UIApplication.didReceiveMemoryWarningNotification,
             object: nil
         )
+    }
+
+    func bootstrapSessionIfNeeded() {
+        guard !didBootstrapSession else { return }
+        didBootstrapSession = true
         restoreSessionOrCreateDefault()
     }
 
@@ -513,13 +531,17 @@ final class TabManager: NSObject, ObservableObject, WKNavigationDelegate, WKUIDe
 
     var activeProfile: BrowserProfile {
         let profiles = syncEngine?.profiles ?? [.defaultProfile]
-        let pid = activeTab?.profileId ?? "default"
-        return profiles.first(where: { $0.id == pid }) ?? profiles.first ?? .defaultProfile
+        let pid = activeTab?.profileId ?? selectedProfileId
+        return profiles.first(where: { $0.id == pid })
+            ?? profiles.first(where: { $0.id == selectedProfileId })
+            ?? profiles.first
+            ?? .defaultProfile
     }
 
     // MARK: - Session Persistence & Lazy Tab Loading
 
     private func restoreSessionOrCreateDefault() {
+        let validIds = Set((syncEngine?.profiles ?? [.defaultProfile]).map(\.id))
         if let data = try? Data(contentsOf: sessionFileURL),
            let saved = try? JSONDecoder().decode(PersistedSessionState.self, from: data),
            !saved.tabs.isEmpty {
@@ -527,7 +549,8 @@ final class TabManager: NSObject, ObservableObject, WKNavigationDelegate, WKUIDe
             var restored: [BrowserTab] = []
             for item in saved.tabs {
                 let targetURL = item.isNewTab ? nil : URL(string: item.urlString)
-                let tab = BrowserTab(id: item.id, profileId: item.profileId, initialURL: targetURL)
+                let resolvedPid = validIds.contains(item.profileId) ? item.profileId : "default"
+                let tab = BrowserTab(id: item.id, profileId: resolvedPid, initialURL: targetURL)
                 tab.isNewTab = item.isNewTab || targetURL == nil
                 tab.urlString = item.isNewTab ? "" : item.urlString
                 if !item.title.isEmpty {
@@ -541,12 +564,17 @@ final class TabManager: NSObject, ObservableObject, WKNavigationDelegate, WKUIDe
             } else {
                 self.activeTabId = restored.first?.id
             }
+            if let activePid = activeTab?.profileId, validIds.contains(activePid) {
+                self.selectedProfileId = activePid
+            }
             isRestoringSession = false
             // Only instantiate WKWebView for the visible active tab at cold launch (0ms background lazy restore)
             loadLazyWebViewIfNeeded(for: activeTab)
+            refreshAutoGeoForActiveProfileIfNeeded(force: false)
             return
         }
-        createTab(url: nil, activate: true)
+        let initialPid = validIds.contains(selectedProfileId) ? selectedProfileId : "default"
+        createTab(url: nil, profileId: initialPid, activate: true)
     }
 
     func loadLazyWebViewIfNeeded(for tab: BrowserTab?) {
@@ -641,10 +669,11 @@ final class TabManager: NSObject, ObservableObject, WKNavigationDelegate, WKUIDe
         if activate {
             captureActiveSnapshot()
         }
-        let pid = profileId ?? activeProfile.id
+        let pid = profileId ?? activeTab?.profileId ?? selectedProfileId
         let tab = BrowserTab(profileId: pid, initialURL: url, isPrivate: isPrivate)
         tabs.append(tab)
         if activate {
+            selectedProfileId = pid
             skipAutoLazyLoadTabId = tab.id
             activeTabId = tab.id
             skipAutoLazyLoadTabId = nil
@@ -659,6 +688,7 @@ final class TabManager: NSObject, ObservableObject, WKNavigationDelegate, WKUIDe
     func closeTab(_ id: UUID) {
         guard let idx = tabs.firstIndex(where: { $0.id == id }) else { return }
         let wasPrivate = tabs[idx].isPrivate
+        let fallbackProfileId = tabs[idx].profileId
         recordClosedTabIfEligible(tabs[idx])
         tabs[idx].teardown()
         tabs.remove(at: idx)
@@ -666,7 +696,7 @@ final class TabManager: NSObject, ObservableObject, WKNavigationDelegate, WKUIDe
             Task { await ProfileDataStoreRegistry.shared.resetPrivateDataStore() }
         }
         if tabs.isEmpty {
-            createTab(url: nil, isPrivate: wasPrivate, activate: true)
+            createTab(url: nil, profileId: fallbackProfileId, isPrivate: wasPrivate, activate: true)
             return
         }
         if activeTabId == id {
@@ -677,13 +707,14 @@ final class TabManager: NSObject, ObservableObject, WKNavigationDelegate, WKUIDe
     }
 
     func closeAllPrivateTabs() {
+        let fallbackProfileId = normalTabs.last?.profileId ?? selectedProfileId
         for tab in tabs where tab.isPrivate {
             tab.teardown()
         }
         tabs.removeAll { $0.isPrivate }
         Task { await ProfileDataStoreRegistry.shared.resetPrivateDataStore() }
         if tabs.isEmpty {
-            createTab(url: nil, isPrivate: false, activate: true)
+            createTab(url: nil, profileId: fallbackProfileId, isPrivate: false, activate: true)
             return
         }
         if activeTab == nil {
@@ -694,6 +725,7 @@ final class TabManager: NSObject, ObservableObject, WKNavigationDelegate, WKUIDe
 
     func closeOtherTabs(keeping keepId: UUID) {
         let hadPrivate = tabs.contains(where: { $0.isPrivate })
+        let fallbackProfileId = activeTab?.profileId ?? selectedProfileId
         for tab in tabs where tab.id != keepId {
             recordClosedTabIfEligible(tab)
             tab.teardown()
@@ -703,7 +735,7 @@ final class TabManager: NSObject, ObservableObject, WKNavigationDelegate, WKUIDe
             Task { await ProfileDataStoreRegistry.shared.resetPrivateDataStore() }
         }
         if tabs.isEmpty {
-            createTab(url: nil, activate: true)
+            createTab(url: nil, profileId: fallbackProfileId, activate: true)
             return
         }
         activeTabId = keepId
@@ -712,6 +744,7 @@ final class TabManager: NSObject, ObservableObject, WKNavigationDelegate, WKUIDe
 
     func closeAllTabs() {
         let hadPrivate = tabs.contains(where: { $0.isPrivate })
+        let fallbackProfileId = activeTab?.profileId ?? selectedProfileId
         for tab in tabs {
             recordClosedTabIfEligible(tab)
             tab.teardown()
@@ -720,7 +753,7 @@ final class TabManager: NSObject, ObservableObject, WKNavigationDelegate, WKUIDe
         if hadPrivate {
             Task { await ProfileDataStoreRegistry.shared.resetPrivateDataStore() }
         }
-        createTab(url: nil, activate: true)
+        createTab(url: nil, profileId: fallbackProfileId, activate: true)
     }
 
     func switchTab(byOffset offset: Int) {
@@ -847,13 +880,19 @@ final class TabManager: NSObject, ObservableObject, WKNavigationDelegate, WKUIDe
     }
 
     func handleProfilesChanged() {
-        let profiles = syncEngine?.profiles ?? [.defaultProfile]
+        guard let syncEngine, !syncEngine.profiles.isEmpty else { return }
+        let profiles = syncEngine.profiles
         let validIds = Set(profiles.map(\.id))
+        if !validIds.contains(selectedProfileId) {
+            selectedProfileId = "default"
+        }
+        var reassignedAny = false
         for tab in tabs {
             if !validIds.contains(tab.profileId) {
                 let targetUrl = URL(string: tab.urlString)
                 tab.teardown()
                 tab.profileId = "default"
+                reassignedAny = true
                 if !tab.isNewTab, let targetUrl {
                     load(url: targetUrl, in: tab)
                 }
@@ -880,9 +919,14 @@ final class TabManager: NSObject, ObservableObject, WKNavigationDelegate, WKUIDe
             configureUserScripts(
                 on: webView.configuration.userContentController,
                 profile: profile,
-                initialURL: pageURL
+                initialURL: pageURL,
+                force: false
             )
         }
+        if reassignedAny {
+            scheduleSessionSave()
+        }
+        objectWillChange.send()
     }
 
     func applyProfileChanges(profileId: String, reloadLiveTabs: Bool = true) {
@@ -1013,6 +1057,7 @@ final class TabManager: NSObject, ObservableObject, WKNavigationDelegate, WKUIDe
     func load(url: URL, in tab: BrowserTab, seekSeconds: Double? = nil) {
         let profiles = syncEngine?.profiles ?? [.defaultProfile]
         let profile = profiles.first(where: { $0.id == tab.profileId }) ?? .defaultProfile
+        ensureAutoGeoAlignedIfNeeded(for: profile, force: false)
         let req = makeNavigationRequest(for: url, profile: profile)
         let effectiveURL = req.url ?? url
         let webView = ensureWebView(for: tab)
@@ -1070,6 +1115,7 @@ final class TabManager: NSObject, ObservableObject, WKNavigationDelegate, WKUIDe
             webView.customUserAgent = customUA
         }
         tab.webView = webView
+        tab.webViewRevision += 1
 
         tab.progressObservation = webView.observe(\.estimatedProgress, options: [.new]) { [weak tab, weak webView] _, _ in
             Task { @MainActor [weak tab, weak webView] in
@@ -1137,13 +1183,14 @@ final class TabManager: NSObject, ObservableObject, WKNavigationDelegate, WKUIDe
     private func configureUserScripts(on ucc: WKUserContentController, profile: BrowserProfile, initialURL: URL?, force: Bool = true) {
         let shieldEnabled = blockRogueAppJumps && profile.fingerprint.blockTrackers && !isHostAppJumpWhitelisted(initialURL)
         let fpScript = ProfileDataStoreRegistry.shared.fingerprintUserScript(for: profile)
+        let personaSig = ProfileDataStoreRegistry.shared.personaSignature(for: profile)
         let darkSig = "\(appTheme.rawValue)|\(webDarkModeFollowTheme ? 1 : 0)|\(webDarkModeWhitelistHosts.sorted().joined(separator: ","))"
         let allUserscripts = syncEngine?.userscripts ?? []
         let allPlugins = syncEngine?.sidebarPlugins ?? []
         let scriptSig = [
             shieldEnabled ? "1" : "0",
             devToolsActive ? "1" : "0",
-            fpScript != nil ? "fp1" : "fp0",
+            personaSig,
             profile.id,
             darkSig,
             String(allUserscripts.count),
@@ -1387,11 +1434,87 @@ final class TabManager: NSObject, ObservableObject, WKNavigationDelegate, WKUIDe
 
     func switchProfileForActiveTab(_ profileId: String) {
         guard let tab = activeTab else { return }
-        let currentUrl = URL(string: tab.urlString)
-        tab.teardown()
-        tab.profileId = profileId
-        if !tab.isNewTab, let currentUrl {
-            load(url: currentUrl, in: tab)
+        let profiles = syncEngine?.profiles ?? [.defaultProfile]
+        guard let targetProfile = profiles.first(where: { $0.id == profileId }) else { return }
+        selectedProfileId = profileId
+        if tab.profileId != profileId {
+            let currentUrl = URL(string: tab.urlString)
+            let wasNewTab = tab.isNewTab
+            tab.teardown()
+            tab.profileId = profileId
+            tab.loadError = nil
+            objectWillChange.send()
+            scheduleSessionSave()
+            if !wasNewTab, let currentUrl {
+                load(url: currentUrl, in: tab)
+            }
+        } else {
+            objectWillChange.send()
+        }
+        ensureAutoGeoAlignedIfNeeded(for: targetProfile, force: false)
+        showToast(L10n.t("已切换至「\(targetProfile.name)」", "Switched to \"\(targetProfile.name)\""))
+    }
+
+    func refreshAutoGeoForActiveProfileIfNeeded(force: Bool = false) {
+        ensureAutoGeoAlignedIfNeeded(for: activeProfile, force: force)
+    }
+
+    func ensureAutoGeoAlignedIfNeeded(for profile: BrowserProfile, force: Bool = false) {
+        guard ProfileDataStoreRegistry.shared.effectiveSpoofingEnabled(for: profile),
+              profile.fingerprint.autoAlignProxyGeo != false else {
+            return
+        }
+        let manualTzEmpty = (profile.fingerprint.timezone ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let manualLangEmpty = (profile.fingerprint.language ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        guard manualTzEmpty || manualLangEmpty else {
+            return
+        }
+
+        let currentSig = ProfileDataStoreRegistry.shared.proxySignature(for: profile)
+        let now = Date().timeIntervalSince1970
+        let geo = profile.fingerprint.resolvedGeo
+        let isAligned = geo?.status == "aligned"
+        let sigMatches = geo?.proxySig == currentSig
+        let ageSec = (now * 1000 - (geo?.updatedAt ?? 0)) / 1000
+        let needsProbe = force || !isAligned || !sigMatches || ageSec > 300
+        guard needsProbe else { return }
+
+        if inFlightGeoProbeIds.contains(profile.id) { return }
+        if !force, let lastAttempt = lastGeoProbeAttemptByProfile[profile.id], now - lastAttempt < 10 {
+            return
+        }
+
+        inFlightGeoProbeIds.insert(profile.id)
+        lastGeoProbeAttemptByProfile[profile.id] = now
+
+        let prevEffTz = ProfileDataStoreRegistry.shared.effectiveTimezone(for: profile)
+        let prevEffLang = ProfileDataStoreRegistry.shared.effectiveLanguage(for: profile)
+        let targetProfileId = profile.id
+
+        Task { [weak self] in
+            let result = await ProfileDataStoreRegistry.shared.probeExitGeo(for: profile)
+            await MainActor.run {
+                guard let self else { return }
+                self.inFlightGeoProbeIds.remove(targetProfileId)
+                guard result.status == "aligned" else { return }
+                let profiles = self.syncEngine?.profiles ?? [.defaultProfile]
+                guard var latest = profiles.first(where: { $0.id == targetProfileId }) else { return }
+                // Ensure proxy config hasn't changed while probing
+                guard ProfileDataStoreRegistry.shared.proxySignature(for: latest) == result.proxySig else { return }
+                latest.fingerprint.resolvedGeo = result
+                self.syncEngine?.upsertProfile(latest)
+
+                let nextEffTz = ProfileDataStoreRegistry.shared.effectiveTimezone(for: latest)
+                let nextEffLang = ProfileDataStoreRegistry.shared.effectiveLanguage(for: latest)
+                if prevEffTz != nextEffTz || prevEffLang != nextEffLang {
+                    self.applyProfileChanges(profileId: targetProfileId, reloadLiveTabs: true)
+                    if let nextEffTz, !nextEffTz.isEmpty, self.activeProfile.id == targetProfileId {
+                        self.showToast(L10n.t("时区已自动对齐：\(nextEffTz)", "Timezone aligned: \(nextEffTz)"))
+                    }
+                } else {
+                    self.handleProfilesChanged()
+                }
+            }
         }
     }
 

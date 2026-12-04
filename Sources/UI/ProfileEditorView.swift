@@ -511,11 +511,16 @@ struct ProfileEditorView: View {
         if result.status == "aligned" {
             resolvedGeo = result
             if applyToManualFields {
-                if let tz = result.timezone, !tz.isEmpty {
-                    timezone = tz
-                }
-                if let lang = result.language, !lang.isEmpty {
-                    language = lang
+                if autoAlignProxyGeo {
+                    timezone = ""
+                    language = ""
+                } else {
+                    if let tz = result.timezone, !tz.isEmpty {
+                        timezone = tz
+                    }
+                    if let lang = result.language, !lang.isEmpty {
+                        language = lang
+                    }
                 }
                 tabManager.showToast(L10n.t(
                     "已对齐代理出口：\(result.timezone ?? "") · \(result.language ?? "")",

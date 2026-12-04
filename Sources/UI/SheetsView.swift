@@ -13,7 +13,7 @@ struct MenuSheetView: View {
     @Environment(\.dismiss) private var dismiss
 
     private var appVersionLabel: String {
-        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.2.1"
+        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.2.2"
     }
 
     var body: some View {
@@ -956,8 +956,15 @@ struct ProfilesSheetView: View {
                                 tint: prof.proxyMode == .custom ? .cyan : .secondary
                             )
                             if spoofingOn {
+                                let hasManualTz = !(prof.fingerprint.timezone ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                                let tzBadge: String = {
+                                    if let effTz {
+                                        return hasManualTz ? effTz : L10n.t("自动: \(effTz)", "Auto: \(effTz)")
+                                    }
+                                    return L10n.t("待对齐时区", "Auto TZ")
+                                }()
                                 profileBadge(
-                                    text: effTz ?? L10n.t("自动时区", "Auto TZ"),
+                                    text: tzBadge,
                                     tint: .indigo
                                 )
                                 if let effLang {

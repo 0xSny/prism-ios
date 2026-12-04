@@ -13,8 +13,8 @@ jobs:
   build-ios:
     runs-on: macos-15-intel
     env:
-      APP_VERSION: "1.2.1"
-      BUILD_NUMBER: "1201"
+      APP_VERSION: "1.2.2"
+      BUILD_NUMBER: "1202"
       BUNDLE_ID: "com.zzaoo.prism.mobile"
     steps:
       - name: Checkout repository
@@ -86,7 +86,7 @@ jobs:
                     "size": ${IPA_SIZE},
                     "minOSVersion": "17.0",
                     "downloadURL": "https://prism.zzaoo.com/releases/Prism-${APP_VERSION}.ipa",
-                    "localizedDescription": "v${APP_VERSION}：新增无痕隐私标签页、英文网页自动翻译与 10 种目标语言选择、应用内版本更新检测、网页导出 PDF 与整页长截图、增强型断网/代理错误诊断页，以及 WebKit 进程预热与脚本缓存加载提速。"
+                    "localizedDescription": "v${APP_VERSION}：修复隔离身份偶发切回默认身份问题与冷启动时序、全面加固 WebKit 时区伪装（Date 全方法/无 new 调用/同源 iframe 防泄露），并补齐后台自动按代理出口 IP 对齐时区与语言。"
                   }
                 ]
               }
@@ -112,12 +112,10 @@ jobs:
           name: Prism v${{ env.APP_VERSION }} (Unsigned IPA)
           body: |
             Prism v${APP_VERSION} 无签名原生 `.ipa` 与 AltStore / ESign / OmniSign / Feather 软件源。
-            - 新增：无痕隐私浏览标签页（基于非持久容器，关闭即销毁 Cookie/缓存，不记录历史与会话）。
-            - 新增：英文网页自动翻译与 10 种目标语言选择（支持桌面端同步）。
-            - 新增：应用内版本更新检测（启动静默检查 & 菜单手动检查，发现新版红点提醒并支持一键下载 IPA）。
-            - 新增：网页导出为 PDF 与整页长截图保存至系统相册。
-            - 新增：增强型断网/代理错误诊断页（区分离线/代理/DNS/SSL，支持切回系统代理重试与页内测出口 IP）。
-            - 优化：冷启动异步预热 WebKit 进程、扩大缓存并缓存静态注入脚本，显著提升网页首开速度。
+            - 修复：隔离身份偶发切回默认身份的问题（冷启动时序、会话持久化、SwiftUI WebView 重绑及空白页保留原身份）。
+            - 加固：WebKit 时区伪装全面覆盖 Date 本地 getter、无 new 的 Date() 调用及同源动态 iframe 防泄露。
+            - 新增：后台自动按代理出口 IP 对齐时区与语言（切身份 / 切节点回前台自动校验，代理变更即作废旧缓存）。
+            - 包含 v1.2.1 全部特性：无痕隐私标签页、英文网页自动翻译、应用内更新检测、导出 PDF / 整页长截图、增强型错误诊断页。
             - 无受限权限（No restricted entitlements），完整实心 AppIcon，个人证书 / 自签工具直接安装。
             - 官方自签源 URL：`https://prism.zzaoo.com/ios/repo.json`
           files: |

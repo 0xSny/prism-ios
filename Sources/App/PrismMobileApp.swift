@@ -68,6 +68,7 @@ final class PrismAppStateContainer {
         syncEngine.onProfilesChanged = { [weak tabManager] in
             tabManager?.handleProfilesChanged()
         }
+        tabManager.bootstrapSessionIfNeeded()
         syncEngine.onUserscriptsChanged = { [weak tabManager] in
             tabManager?.reapplyUserscriptsToAllTabs()
         }
@@ -133,6 +134,7 @@ final class PrismSceneDelegate: UIResponder, UIWindowSceneDelegate {
     ) {
         guard let windowScene = scene as? UIWindowScene else { return }
         let state = PrismAppStateContainer.shared
+        state.bootstrapIfNeeded()
         let rootView = BrowserRootView(
             syncEngine: state.syncEngine,
             tabManager: state.tabManager,
@@ -155,7 +157,6 @@ final class PrismSceneDelegate: UIResponder, UIWindowSceneDelegate {
         win.makeKeyAndVisible()
         self.window = win
 
-        state.bootstrapIfNeeded()
         for ctx in connectionOptions.urlContexts {
             state.tabManager.handleDeepLink(ctx.url)
         }
@@ -171,6 +172,7 @@ final class PrismSceneDelegate: UIResponder, UIWindowSceneDelegate {
     func sceneDidBecomeActive(_ scene: UIScene) {
         let state = PrismAppStateContainer.shared
         state.tabManager.syncAppearanceOnForegroundResume(window: window)
+        state.tabManager.refreshAutoGeoForActiveProfileIfNeeded(force: false)
         state.handoffService.handleForegroundResume(syncEngine: state.syncEngine)
         state.tabManager.checkClipboardForURL()
     }

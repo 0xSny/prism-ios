@@ -226,7 +226,7 @@ final class SyncEngine: ObservableObject {
                 "authKey": derived.authKey,
                 "deviceName": UIDevice.current.name,
                 "platform": "ios",
-                "appVersion": Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.2.1",
+                "appVersion": Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.2.2",
             ])
 
             let (data, resp) = try await URLSession.shared.data(for: req)
@@ -291,7 +291,7 @@ final class SyncEngine: ObservableObject {
                 "authKey": derived.authKey,
                 "deviceName": UIDevice.current.name,
                 "platform": "ios",
-                "appVersion": Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.2.1",
+                "appVersion": Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.2.2",
             ])
 
             let (data, resp) = try await URLSession.shared.data(for: req)

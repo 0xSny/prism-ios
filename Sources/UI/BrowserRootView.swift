@@ -60,6 +60,7 @@ struct BrowserRootView: View {
                     } else {
                         WebViewControllerRepresentable(
                             tabId: tab.id,
+                            webViewRevision: tab.webViewRevision,
                             tab: tab,
                             tabManager: tabManager,
                             bottomChromeInset: hideDockForWebKeyboard ? 0 : (isChromeCollapsed ? 36 : 96),
@@ -1241,6 +1242,7 @@ final class PrismWebViewController: UIViewController {
 
 struct WebViewControllerRepresentable: UIViewControllerRepresentable {
     let tabId: UUID
+    let webViewRevision: Int
     let tab: BrowserTab
     let tabManager: TabManager
     let bottomChromeInset: CGFloat
