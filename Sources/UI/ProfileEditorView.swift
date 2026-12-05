@@ -541,7 +541,11 @@ struct ProfileEditorView: View {
     private func saveProfile() {
         let updated = buildDraftProfile()
         syncEngine.upsertProfile(updated)
-        tabManager.applyProfileChanges(profileId: updated.id, reloadLiveTabs: true)
+        if !isEditMode {
+            tabManager.switchProfileForActiveTab(updated.id)
+        } else {
+            tabManager.applyProfileChanges(profileId: updated.id, reloadLiveTabs: true)
+        }
         tabManager.showToast(
             isEditMode
                 ? L10n.t("已更新身份 \"\(updated.name)\"", "Updated profile \"\(updated.name)\"")

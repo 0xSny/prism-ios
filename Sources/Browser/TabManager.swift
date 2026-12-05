@@ -148,9 +148,6 @@ final class TabManager: NSObject, ObservableObject, WKNavigationDelegate, WKUIDe
             if let nextId = activeTabId, nextId != oldValue {
                 let targetTab = tabs.first(where: { $0.id == nextId })
                 targetTab?.lastActiveAt = Date().timeIntervalSince1970
-                if let pid = targetTab?.profileId, !pid.isEmpty, selectedProfileId != pid {
-                    selectedProfileId = pid
-                }
                 if nextId != skipAutoLazyLoadTabId {
                     loadLazyWebViewIfNeeded(for: targetTab)
                 }
@@ -558,8 +555,16 @@ final class TabManager: NSObject, ObservableObject, WKNavigationDelegate, WKUIDe
 
     // MARK: - Session Persistence & Lazy Tab Loading
 
+    private func resolvedPreferredProfileId() -> String {
+        let validIds = Set((syncEngine?.profiles ?? [.defaultProfile]).map(\.id))
+        return validIds.contains(selectedProfileId) ? selectedProfileId : "default"
+    }
+
     private func restoreSessionOrCreateDefault() {
         let validIds = Set((syncEngine?.profiles ?? [.defaultProfile]).map(\.id))
+        if !validIds.contains(selectedProfileId) {
+            selectedProfileId = "default"
+        }
         if let data = try? Data(contentsOf: sessionFileURL),
            let saved = try? JSONDecoder().decode(PersistedSessionState.self, from: data),
            !saved.tabs.isEmpty {
@@ -582,17 +587,21 @@ final class TabManager: NSObject, ObservableObject, WKNavigationDelegate, WKUIDe
             } else {
                 self.activeTabId = restored.first?.id
             }
-            if let activePid = activeTab?.profileId, validIds.contains(activePid) {
-                self.selectedProfileId = activePid
+            var alignedBlankTab = false
+            if let cur = activeTab, cur.isNewTab, cur.profileId != selectedProfileId {
+                cur.profileId = selectedProfileId
+                alignedBlankTab = true
             }
             isRestoringSession = false
+            if alignedBlankTab {
+                saveSessionImmediately()
+            }
             // Only instantiate WKWebView for the visible active tab at cold launch (0ms background lazy restore)
             loadLazyWebViewIfNeeded(for: activeTab)
             refreshAutoGeoForActiveProfileIfNeeded(force: false)
             return
         }
-        let initialPid = validIds.contains(selectedProfileId) ? selectedProfileId : "default"
-        createTab(url: nil, profileId: initialPid, activate: true)
+        createTab(url: nil, profileId: resolvedPreferredProfileId(), activate: true)
     }
 
     func loadLazyWebViewIfNeeded(for tab: BrowserTab?) {
@@ -616,7 +625,8 @@ final class TabManager: NSObject, ObservableObject, WKNavigationDelegate, WKUIDe
     func saveSessionImmediately() {
         sessionSaveTask?.cancel()
         sessionSaveTask = nil
-        let items = tabs.filter { !$0.isPrivate }.map { tab in
+        let normal = tabs.filter { !$0.isPrivate }
+        let items = normal.map { tab in
             PersistedTabItem(
                 id: tab.id,
                 profileId: tab.profileId,
@@ -625,12 +635,20 @@ final class TabManager: NSObject, ObservableObject, WKNavigationDelegate, WKUIDe
                 isNewTab: tab.isNewTab
             )
         }
-        let state = PersistedSessionState(tabs: items, activeTabId: activeTab?.isPrivate == true ? items.first?.id : activeTabId)
-        let targetURL = sessionFileURL
-        if let data = try? JSONEncoder().encode(state) {
-            Task.detached(priority: .utility) {
-                try? data.write(to: targetURL, options: .atomic)
+        let persistedActiveId: UUID? = {
+            if let active = activeTab, !active.isPrivate {
+                return active.id
             }
+            if let sameProfile = normal
+                .filter({ $0.profileId == selectedProfileId })
+                .max(by: { $0.lastActiveAt < $1.lastActiveAt }) {
+                return sameProfile.id
+            }
+            return normal.max(by: { $0.lastActiveAt < $1.lastActiveAt })?.id ?? items.first?.id
+        }()
+        let state = PersistedSessionState(tabs: items, activeTabId: persistedActiveId)
+        if let data = try? JSONEncoder().encode(state) {
+            try? data.write(to: sessionFileURL, options: .atomic)
         }
     }
 
@@ -687,11 +705,15 @@ final class TabManager: NSObject, ObservableObject, WKNavigationDelegate, WKUIDe
         if activate {
             captureActiveSnapshot()
         }
-        let pid = profileId ?? activeTab?.profileId ?? selectedProfileId
+        let validIds = Set((syncEngine?.profiles ?? [.defaultProfile]).map(\.id))
+        let requestedPid = profileId.flatMap { validIds.contains($0) ? $0 : nil }
+        let pid = requestedPid ?? resolvedPreferredProfileId()
         let tab = BrowserTab(profileId: pid, initialURL: url, isPrivate: isPrivate)
         tabs.append(tab)
         if activate {
-            selectedProfileId = pid
+            if requestedPid != nil, selectedProfileId != pid {
+                selectedProfileId = pid
+            }
             skipAutoLazyLoadTabId = tab.id
             activeTabId = tab.id
             skipAutoLazyLoadTabId = nil
@@ -699,14 +721,17 @@ final class TabManager: NSObject, ObservableObject, WKNavigationDelegate, WKUIDe
         if let url {
             load(url: url, in: tab, seekSeconds: seekSeconds)
         }
-        scheduleSessionSave()
+        if requestedPid != nil && activate {
+            saveSessionImmediately()
+        } else {
+            scheduleSessionSave()
+        }
         return tab
     }
 
     func closeTab(_ id: UUID) {
         guard let idx = tabs.firstIndex(where: { $0.id == id }) else { return }
         let wasPrivate = tabs[idx].isPrivate
-        let fallbackProfileId = tabs[idx].profileId
         recordClosedTabIfEligible(tabs[idx])
         tabs[idx].teardown()
         tabs.remove(at: idx)
@@ -714,18 +739,25 @@ final class TabManager: NSObject, ObservableObject, WKNavigationDelegate, WKUIDe
             Task { await ProfileDataStoreRegistry.shared.resetPrivateDataStore() }
         }
         if tabs.isEmpty {
-            createTab(url: nil, profileId: fallbackProfileId, isPrivate: wasPrivate, activate: true)
+            createTab(url: nil, profileId: resolvedPreferredProfileId(), isPrivate: wasPrivate, activate: true)
             return
         }
         if activeTabId == id {
-            let nextIdx = min(idx, tabs.count - 1)
-            activeTabId = tabs[nextIdx].id
+            let preferredPid = resolvedPreferredProfileId()
+            if let sameProfileTab = tabs
+                .filter({ $0.profileId == preferredPid && $0.isPrivate == wasPrivate })
+                .max(by: { $0.lastActiveAt < $1.lastActiveAt }) {
+                activeTabId = sameProfileTab.id
+            } else {
+                let nextIdx = min(idx, tabs.count - 1)
+                activeTabId = tabs[nextIdx].id
+            }
         }
         scheduleSessionSave()
     }
 
     func closeAllPrivateTabs() {
-        let fallbackProfileId = normalTabs.last?.profileId ?? selectedProfileId
+        let fallbackProfileId = resolvedPreferredProfileId()
         for tab in tabs where tab.isPrivate {
             tab.teardown()
         }
@@ -743,7 +775,7 @@ final class TabManager: NSObject, ObservableObject, WKNavigationDelegate, WKUIDe
 
     func closeOtherTabs(keeping keepId: UUID) {
         let hadPrivate = tabs.contains(where: { $0.isPrivate })
-        let fallbackProfileId = activeTab?.profileId ?? selectedProfileId
+        let fallbackProfileId = resolvedPreferredProfileId()
         for tab in tabs where tab.id != keepId {
             recordClosedTabIfEligible(tab)
             tab.teardown()
@@ -762,7 +794,7 @@ final class TabManager: NSObject, ObservableObject, WKNavigationDelegate, WKUIDe
 
     func closeAllTabs() {
         let hadPrivate = tabs.contains(where: { $0.isPrivate })
-        let fallbackProfileId = activeTab?.profileId ?? selectedProfileId
+        let fallbackProfileId = resolvedPreferredProfileId()
         for tab in tabs {
             recordClosedTabIfEligible(tab)
             tab.teardown()
@@ -1476,6 +1508,9 @@ final class TabManager: NSObject, ObservableObject, WKNavigationDelegate, WKUIDe
         let profiles = syncEngine?.profiles ?? [.defaultProfile]
         guard let targetProfile = profiles.first(where: { $0.id == profileId }) else { return }
         selectedProfileId = profileId
+        for blankTab in tabs where blankTab.id != tab.id && blankTab.isNewTab {
+            blankTab.profileId = profileId
+        }
         if tab.profileId != profileId {
             let currentUrl = URL(string: tab.urlString)
             let wasNewTab = tab.isNewTab
@@ -1483,12 +1518,13 @@ final class TabManager: NSObject, ObservableObject, WKNavigationDelegate, WKUIDe
             tab.profileId = profileId
             tab.loadError = nil
             objectWillChange.send()
-            scheduleSessionSave()
+            saveSessionImmediately()
             if !wasNewTab, let currentUrl {
                 load(url: currentUrl, in: tab)
             }
         } else {
             objectWillChange.send()
+            saveSessionImmediately()
         }
         ensureAutoGeoAlignedIfNeeded(for: targetProfile, force: false)
         showToast(L10n.t("已切换至「\(targetProfile.name)」", "Switched to \"\(targetProfile.name)\""))

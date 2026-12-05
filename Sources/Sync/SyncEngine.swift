@@ -117,6 +117,7 @@ final class SyncEngine: ObservableObject {
 
     private let cacheDir: URL
     private let cacheWriter = LocalCacheWriter()
+    private var profilesFileURL: URL { cacheDir.appendingPathComponent("profiles-local.json") }
     var onRemotePortableSettings: ((PortableSettings) -> Void)?
     var onProfilesChanged: (() -> Void)?
     var onUserscriptsChanged: (() -> Void)?
@@ -129,6 +130,7 @@ final class SyncEngine: ObservableObject {
         try? FileManager.default.createDirectory(at: cacheDir, withIntermediateDirectories: true)
 
         self.autoSyncIntervalMinutes = UserDefaults.standard.object(forKey: "prism.autoSyncInterval") as? Int ?? 5
+        loadLocalProfiles()
         loadLocalCache()
 
         if let saved = CryptoVault.loadSession() {
@@ -1215,6 +1217,7 @@ final class SyncEngine: ObservableObject {
         } else {
             profiles.append(profile)
         }
+        saveProfilesImmediately()
         onProfilesChanged?()
         saveLocalCache()
     }
@@ -1222,6 +1225,7 @@ final class SyncEngine: ObservableObject {
     func deleteProfile(id: String) {
         guard id != "default" else { return }
         profiles.removeAll { $0.id == id }
+        saveProfilesImmediately()
         onProfilesChanged?()
         saveLocalCache()
     }
@@ -1488,6 +1492,40 @@ final class SyncEngine: ObservableObject {
         }
     }
 
+    private func normalizedProfiles(_ raw: [BrowserProfile]) -> [BrowserProfile] {
+        var seenIds = Set<String>()
+        var deduped: [BrowserProfile] = []
+        for p in raw where seenIds.insert(p.id).inserted {
+            deduped.append(p)
+        }
+        if !seenIds.contains("default") {
+            deduped.insert(.defaultProfile, at: 0)
+        }
+        return deduped
+    }
+
+    private func saveProfilesImmediately() {
+        if let data = try? JSONEncoder().encode(profiles) {
+            try? data.write(to: profilesFileURL, options: .atomic)
+        }
+    }
+
+    private func loadLocalProfiles() {
+        if let data = try? Data(contentsOf: profilesFileURL),
+           let decoded = try? JSONDecoder().decode([BrowserProfile].self, from: data),
+           !decoded.isEmpty {
+            self.profiles = normalizedProfiles(decoded)
+            return
+        }
+        let vaultUrl = cacheDir.appendingPathComponent("vault-state.json")
+        if let vData = try? Data(contentsOf: vaultUrl),
+           let snap = try? JSONDecoder().decode(SyncDiskSnapshot.self, from: vData),
+           !snap.profiles.isEmpty {
+            self.profiles = normalizedProfiles(snap.profiles)
+            saveProfilesImmediately()
+        }
+    }
+
     private func loadLocalCache() {
         let url = cacheDir.appendingPathComponent("vault-state.json")
         guard let data = try? Data(contentsOf: url),
@@ -1496,16 +1534,9 @@ final class SyncEngine: ObservableObject {
         self.passwords = snap.passwords
         self.history = snap.history
         self.homeConfig = snap.homeConfig
-        if !snap.profiles.isEmpty {
-            var seenIds = Set<String>()
-            var deduped: [BrowserProfile] = []
-            for p in snap.profiles where seenIds.insert(p.id).inserted {
-                deduped.append(p)
-            }
-            if !seenIds.contains("default") {
-                deduped.insert(.defaultProfile, at: 0)
-            }
-            self.profiles = deduped
+        if !FileManager.default.fileExists(atPath: profilesFileURL.path), !snap.profiles.isEmpty {
+            self.profiles = normalizedProfiles(snap.profiles)
+            saveProfilesImmediately()
         }
         self.userscripts = snap.userscripts ?? []
         self.sidebarPlugins = snap.sidebarPlugins ?? []

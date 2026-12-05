@@ -121,6 +121,10 @@ final class PrismAppDelegate: UIResponder, UIApplicationDelegate, UNUserNotifica
         config.delegateClass = PrismSceneDelegate.self
         return config
     }
+
+    func applicationWillTerminate(_ application: UIApplication) {
+        PrismAppStateContainer.shared.tabManager.saveSessionImmediately()
+    }
 }
 
 @MainActor
@@ -175,6 +179,10 @@ final class PrismSceneDelegate: UIResponder, UIWindowSceneDelegate {
         state.tabManager.refreshAutoGeoForActiveProfileIfNeeded(force: false)
         state.handoffService.handleForegroundResume(syncEngine: state.syncEngine)
         state.tabManager.checkClipboardForURL()
+    }
+
+    func sceneWillResignActive(_ scene: UIScene) {
+        PrismAppStateContainer.shared.tabManager.saveSessionImmediately()
     }
 
     func sceneDidEnterBackground(_ scene: UIScene) {

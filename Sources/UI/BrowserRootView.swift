@@ -108,7 +108,7 @@ struct BrowserRootView: View {
                                             isSpeed2x = pressing
                                         }
                                         let rate = pressing ? 2.0 : prevPlaybackRateBefore2x
-                                        tab.webView?.evaluateJavaScript("window.__prismVideoControl && window.__prismVideoControl('rate', \(rate));", completionHandler: nil)
+                                        tab.webView?.evaluateJavaScript("window.__prismVideoControl && window.__prismVideoControl('rate', \(rate));", in: nil, in: .defaultClient, completionHandler: nil)
                                     }, perform: {})
                             }
                         }
@@ -229,7 +229,7 @@ struct BrowserRootView: View {
                                     isScrubbingVideo = false
                                 }
                                 let sec = scrubOffsetSec
-                                tab.webView?.evaluateJavaScript("window.__prismVideoControl && window.__prismVideoControl('seekBy', \(sec));", completionHandler: nil)
+                                tab.webView?.evaluateJavaScript("window.__prismVideoControl && window.__prismVideoControl('seekBy', \(sec));", in: nil, in: .defaultClient, completionHandler: nil)
                             }
                         }
                     )
