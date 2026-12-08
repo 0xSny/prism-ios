@@ -23,6 +23,7 @@ final class ProfileDataStoreRegistry {
 
     func resetPrivateDataStore() async {
         ProfileNetworkSessions.shared.resetPrivateSessions()
+        PluginPageStorageStore.shared.clearPrivateNamespaces()
         guard let store = privateDataStore else { return }
         privateDataStore = nil
         let types = WKWebsiteDataStore.allWebsiteDataTypes()

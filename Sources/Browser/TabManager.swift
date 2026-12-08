@@ -1525,7 +1525,8 @@ final class TabManager: NSObject, ObservableObject, WKNavigationDelegate, WKUIDe
             }
             let pluginScripts = PluginContentScriptEngine.shared.buildWKUserScripts(
                 plugins: allPlugins,
-                profileId: profile.id
+                profileId: profile.id,
+                isPrivate: ownerTab?.isPrivate ?? false
             )
             for ps in pluginScripts {
                 ucc.addUserScript(ps)
@@ -3793,6 +3794,54 @@ final class WeakPluginBridgeReplyHandler: NSObject, WKScriptMessageHandlerWithRe
     }
 }
 
+extension TabManager {
+    /// `prismPage.storage` backend. The plugin comes from the content world the message was sent
+    /// in, the identity from the sending tab and the origin from the frame's security origin —
+    /// never from the message body.
+    fileprivate func handlePluginPageStorage(message: WKScriptMessage, body: [String: Any]) -> [String: Any] {
+        let worldPrefix = "prism-cs-"
+        guard let worldName = message.world.name, worldName.hasPrefix(worldPrefix),
+              let tab = tabs.first(where: { $0.webView === message.webView }) else {
+            return ["ok": false, "error": "storage unavailable"]
+        }
+        let pluginId = String(worldName.dropFirst(worldPrefix.count))
+        guard let plugin = (syncEngine?.sidebarPlugins ?? []).first(where: { $0.id == pluginId }),
+              plugin.enabled,
+              plugin.manifest.permissions.contains("prismPage") else {
+            return ["ok": false, "error": "plugin not allowed"]
+        }
+        let sec = message.frameInfo.securityOrigin
+        let scheme = sec.protocol.lowercased()
+        let origin: String
+        if scheme == "http" || scheme == "https", !sec.host.isEmpty {
+            let defaultPort = scheme == "https" ? 443 : 80
+            origin = (sec.port != 0 && sec.port != defaultPort)
+                ? "\(scheme)://\(sec.host.lowercased()):\(sec.port)"
+                : "\(scheme)://\(sec.host.lowercased())"
+        } else {
+            origin = "null"
+        }
+        let ns = PluginPageStorageStore.namespace(profileId: tab.profileId, isPrivate: tab.isPrivate)
+        let store = PluginPageStorageStore.shared
+        switch body["op"] as? String {
+        case "load":
+            return ["ok": true, "data": store.entries(namespace: ns, pluginId: pluginId, origin: origin)]
+        case "set":
+            guard let key = body["key"] as? String, let json = body["value"] as? String else {
+                return ["ok": false, "error": "bad value"]
+            }
+            let ok = store.set(namespace: ns, pluginId: pluginId, origin: origin, key: key, json: json)
+            return ok ? ["ok": true] : ["ok": false, "error": "quota exceeded"]
+        case "remove":
+            guard let key = body["key"] as? String else { return ["ok": false, "error": "bad key"] }
+            store.set(namespace: ns, pluginId: pluginId, origin: origin, key: key, json: nil)
+            return ["ok": true]
+        default:
+            return ["ok": false, "error": "unknown op"]
+        }
+    }
+}
+
 extension TabManager: WKScriptMessageHandlerWithReply {
     func userContentController(
         _ userContentController: WKUserContentController,
@@ -3821,6 +3870,10 @@ extension TabManager: WKScriptMessageHandlerWithReply {
                     replyHandler(["ok": false, "error": err.localizedDescription], nil)
                 }
             }
+            return
+        }
+        if body["__storage"] as? Bool == true {
+            replyHandler(handlePluginPageStorage(message: message, body: body), nil)
             return
         }
         if body["__reply"] as? Bool == true {

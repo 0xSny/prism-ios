@@ -96,8 +96,9 @@ final class PluginContentScriptEngine {
         return out
     }
 
-    func buildWKUserScripts(plugins: [SidebarPluginItem], profileId: String) -> [WKUserScript] {
+    func buildWKUserScripts(plugins: [SidebarPluginItem], profileId: String, isPrivate: Bool = false) -> [WKUserScript] {
         var scripts: [WKUserScript] = []
+        let storageNamespace = PluginPageStorageStore.namespace(profileId: profileId, isPrivate: isPrivate)
         for plugin in plugins where plugin.enabled {
             if plugin.disabledProfileIds?.contains(profileId) == true { continue }
             guard plugin.manifest.permissions.contains("contentScripts") else { continue }
@@ -140,6 +141,15 @@ final class PluginContentScriptEngine {
             let cfg = getConfig(profileId: profileId, pluginId: plugin.id)
             let cfgJson = (try? JSONSerialization.data(withJSONObject: cfg)).flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
             let hasPrismPage = plugin.manifest.permissions.contains("prismPage")
+            var storageSnapshotJson = "{}"
+            if hasPrismPage {
+                let snap = PluginPageStorageStore.shared.snapshot(namespace: storageNamespace, pluginId: plugin.id)
+                if let d = try? JSONSerialization.data(withJSONObject: snap),
+                   d.count <= PluginPageStorageStore.maxEmbeddedSnapshotBytes,
+                   let str = String(data: d, encoding: .utf8) {
+                    storageSnapshotJson = str
+                }
+            }
             let isV36 = Double(plugin.manifest.specVersion ?? "3.5") ?? 3.5 >= 3.6
 
             for cs in parsedScripts {
@@ -158,7 +168,8 @@ final class PluginContentScriptEngine {
                     world: cs.world,
                     code: cs.code,
                     configJson: cfgJson,
-                    hasPrismPage: hasPrismPage
+                    hasPrismPage: hasPrismPage,
+                    storageSnapshotJson: storageSnapshotJson
                 )
                 let wrapper = """
                 (() => {

@@ -14,8 +14,8 @@ jobs:
   build-ios:
     runs-on: macos-15-intel
     env:
-      APP_VERSION: "1.2.6"
-      BUILD_NUMBER: "1206"
+      APP_VERSION: "1.2.7"
+      BUILD_NUMBER: "1207"
       BUNDLE_ID: "com.zzaoo.prism.mobile"
     steps:
       - name: Checkout repository
@@ -88,7 +88,7 @@ jobs:
                     "size": ${IPA_SIZE},
                     "minOSVersion": "17.0",
                     "downloadURL": "https://prism.zzaoo.com/releases/Prism-${APP_VERSION}.ipa",
-                    "localizedDescription": "v${APP_VERSION}：隐身加固与体验补全——日常浏览不再挂 fetch/XHR/console 钩子（仅开发者工具打开时注入），网页暗色与插件不再在页面留下 prism 标记，页面世界不再暴露 window.webkit；window.open 弹窗保留 opener（OAuth/支付回调可用），支持 <a download>、HTTP 账号密码认证、标签页前进后退历史恢复、下载记录持久化，并内置系统分享扩展。"
+                    "localizedDescription": "v${APP_VERSION}：插件存储隐私修复——prismPage.storage 改为按身份、按插件加密存在本机，不再写入网站 localStorage（网站无法读取插件数据，也不再留下 __prism_ps_ 标记，旧数据自动迁移并清除）；无痕标签的插件数据只在内存中。包含 v1.2.6 全部隐身加固与弹窗、下载、分享扩展更新。"
                   }
                 ]
               }
@@ -115,15 +115,11 @@ jobs:
           name: Prism v${{ env.APP_VERSION }} (Unsigned IPA)
           body: |
             Prism v${{ env.APP_VERSION }} 无签名原生 `.ipa` 与 AltStore / ESign / OmniSign / Feather 软件源。
-            - 隐身加固：日常浏览不再在页面挂 fetch / XHR / console 钩子（只在开发者工具打开时按需注入，Proxy 保留原生签名）；媒体嗅探改为隔离世界的 Resource Timing 观察。
-            - 去标记：网页暗色改用隔离世界状态 + adoptedStyleSheets，不再写 `prism-dark-style` / `data-prism-*`；插件过滤属性随机化；移除 document 上的 Symbol 守卫。
-            - 页面世界不再注册任何消息通道（不再暴露 `window.webkit`），unsafeWindow 类用户脚本改经隔离世界事件中转，`__prismGm*` 不再出现在页面全局。
-            - 弹窗：`window.open` / target=_blank 返回真实 WebView，保留 `window.opener`、POST 目标与 `window.close()`，OAuth / 支付回调可用。
-            - 下载：支持 `<a download>`（含 blob: / data:），下载记录重启后保留（无痕下载不落盘）。
-            - HTTP Basic / Digest 认证弹窗；标签页休眠与冷启动恢复完整前进后退历史与滚动位置。
-            - 内置系统分享扩展：在其他 App 分享链接或文字到 Prism 直接打开 / 搜索（无需 App Group，自签可用）。
-            - `prism://open` 仅允许 http/https；天气、城市搜索与插件 AI 请求改走当前身份代理。
-            - 包含 v1.2.5 全部安全与性能修复。
+            - 插件存储隐私修复：`prismPage.storage` 改为按身份 / 插件 / 站点加密存放在本机（AES-GCM），不再写入所访问网站的 `localStorage`，网站既读不到插件数据，也不会再留下 `__prism_ps_*` 标记。
+            - 旧数据在插件下次运行时自动迁移到本机，并从网站的 `localStorage` 中删除。
+            - 无痕标签中的插件数据只保存在内存，关闭无痕后清空；卸载插件会一并删除它的存储。
+            - 读取仍为同步 API，并新增 `prismPage.storage.ready`（其他标签写入后的最新值就绪）。
+            - 包含 v1.2.6 全部隐身加固、弹窗、下载、HTTP 认证、历史恢复与分享扩展更新。
           files: |
             dist/Prism-${{ env.APP_VERSION }}.ipa
             dist/repo.json

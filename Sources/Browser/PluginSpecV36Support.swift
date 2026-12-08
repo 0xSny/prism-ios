@@ -3242,36 +3242,72 @@ html[data-prism-surface="popover"] .pui-list { max-height: 235px; }
     setTimeout(() => { item.remove(); }, 2800);
   }
 
-  // 12. prismPage.storage (namespaced per plugin)
-  const storagePrefix = '__prism_ps_' + pluginId + ':';
+  // 12. prismPage.storage (namespaced per identity + plugin + origin)
+  // Backed by native storage, never by the site's localStorage (which the site can read and
+  // which would leave a persistent marker). Reads stay synchronous: a snapshot is embedded in
+  // this isolated world at injection and refreshed once from native; writes go through the bridge.
+  const _psOrigin = String(location.origin || 'null');
+  const _psSend = env && typeof env.storageSend === 'function' ? env.storageSend : null;
+  const _psSnap = (env && env.storageSnapshot && typeof env.storageSnapshot === 'object') ? env.storageSnapshot : {};
+  const _psCache = new Map(Object.entries(_psSnap[_psOrigin] || {}).filter(([, v]) => typeof v === 'string'));
+  const _psEarlyWrites = new Map();
+  let _psLoaded = false;
+  const _psPost = (op, key, value) => {
+    if (!_psSend) return;
+    try { Promise.resolve(_psSend({ op, key, value })).catch(() => {}); } catch {}
+  };
+  const _psWrite = (key, json) => {
+    const k = String(key);
+    if (json === undefined) _psCache.delete(k); else _psCache.set(k, json);
+    if (!_psLoaded) _psEarlyWrites.set(k, json);
+    _psPost(json === undefined ? 'remove' : 'set', k, json);
+  };
+  // One-time migration of the legacy localStorage keys, which are then deleted from the site.
+  try {
+    const legacyPrefix = '__prism_ps_' + pluginId + ':';
+    const legacy = [];
+    for (let i = 0; i < localStorage.length; i++) {
+      const k = localStorage.key(i);
+      if (k && k.startsWith(legacyPrefix)) legacy.push(k);
+    }
+    for (const k of legacy) {
+      const raw = localStorage.getItem(k);
+      const short = k.slice(legacyPrefix.length);
+      if (raw !== null && !_psCache.has(short)) _psWrite(short, raw);
+      localStorage.removeItem(k);
+    }
+  } catch {}
+  const _psReady = !_psSend ? Promise.resolve() : Promise.resolve(_psSend({ op: 'load' })).then((res) => {
+    if (res && res.ok && res.data && typeof res.data === 'object') {
+      _psCache.clear();
+      for (const [k, v] of Object.entries(res.data)) if (typeof v === 'string') _psCache.set(k, v);
+    }
+  }).catch(() => {}).then(() => {
+    _psLoaded = true;
+    for (const [k, v] of _psEarlyWrites) {
+      if (v === undefined) _psCache.delete(k); else _psCache.set(k, v);
+    }
+    _psEarlyWrites.clear();
+  });
   const storageApi = Object.freeze({
     get(key, fallback) {
-      try {
-        const raw = localStorage.getItem(storagePrefix + String(key));
-        return raw !== null ? JSON.parse(raw) : fallback;
-      } catch {
-        return fallback;
-      }
+      const raw = _psCache.get(String(key));
+      if (raw === undefined) return fallback;
+      try { return JSON.parse(raw); } catch { return fallback; }
     },
     set(key, val) {
-      try {
-        if (val === undefined) localStorage.removeItem(storagePrefix + String(key));
-        else localStorage.setItem(storagePrefix + String(key), JSON.stringify(val));
-      } catch {}
+      let json;
+      try { json = val === undefined ? undefined : JSON.stringify(val); } catch { return; }
+      _psWrite(key, json);
     },
     remove(key) {
-      try { localStorage.removeItem(storagePrefix + String(key)); } catch {}
+      _psWrite(key, undefined);
     },
     keys() {
-      const out = [];
-      try {
-        for (let i = 0; i < localStorage.length; i++) {
-          const k = localStorage.key(i);
-          if (k && k.startsWith(storagePrefix)) out.push(k.slice(storagePrefix.length));
-        }
-      } catch {}
-      return out;
+      return Array.from(_psCache.keys());
     },
+    /** Resolves once the latest values from native storage are in (writes from other tabs). */
+    ready: _psReady,
   });
 
   // 13. prismPage.execInMain(fn, ...args)
@@ -3320,7 +3356,8 @@ html[data-prism-surface="popover"] .pui-list { max-height: 235px; }
         world: String,
         code: String,
         configJson: String,
-        hasPrismPage: Bool
+        hasPrismPage: Bool,
+        storageSnapshotJson: String = "{}"
     ) -> String {
         let pidJson = jsonLiteral(pluginId)
         let sidJson = jsonLiteral(scriptId)
@@ -3381,7 +3418,13 @@ html[data-prism-surface="popover"] .pui-list { max-height: 235px; }
               throw new Error((res && res.error) || 'execInMain failed');
             };
             const prismUI = (\(prismUiFactoryScript))({});
-            const prismPage = \(hasPrismPage ? "(\(prismPageFactoryScript))({ prismUI, prismBridge, pluginId: \(pidJson), scriptId: \(sidJson), execInMainRaw: __execInMainRaw, liquidGlassCss: \(cssJson) })" : "undefined");
+            const __storageSend = async (msg) => {
+              const h = window.webkit?.messageHandlers?.prismPluginPageBridge;
+              if (!h) return { ok: false };
+              return await h.postMessage(Object.assign({ __storage: true }, msg));
+            };
+            const __storageSnapshot = \(storageSnapshotJson);
+            const prismPage = \(hasPrismPage ? "(\(prismPageFactoryScript))({ prismUI, prismBridge, pluginId: \(pidJson), scriptId: \(sidJson), execInMainRaw: __execInMainRaw, liquidGlassCss: \(cssJson), storageSend: __storageSend, storageSnapshot: __storageSnapshot })" : "undefined");
             """
         } else {
             // Main (.page) world: zero window.* writes or webkit.messageHandlers exposure

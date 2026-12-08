@@ -462,7 +462,7 @@ final class SyncEngine: ObservableObject {
                 "wipeOldCiphertext": true,
                 "deviceName": UIDevice.current.name,
                 "platform": "ios",
-                "appVersion": (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "1.2.6",
+                "appVersion": (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "1.2.7",
             ]
 
             let cleanRec = recoveryKey.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1448,6 +1448,7 @@ final class SyncEngine: ObservableObject {
         let nowMs = Date().timeIntervalSince1970 * 1000
         sidebarPlugins.removeAll { $0.id == id }
         SidebarPluginStorageStore.shared.clearPlugin(id)
+        PluginPageStorageStore.shared.removePlugin(id)
         let syncId = "plugin:\(id)"
         pendingTombstones.removeAll { $0.scope == "plugins" && $0.itemId == syncId }
         pendingTombstones.append(SyncTombstone(scope: "plugins", itemId: syncId, updatedAt: nowMs))
