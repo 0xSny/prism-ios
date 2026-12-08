@@ -88,13 +88,19 @@ final class ShareViewController: UIViewController {
         return comps.url
     }
 
-    /// Extensions cannot call `UIApplication.shared`; walk the responder chain to the host
-    /// application instead (APPLICATION_EXTENSION_API_ONLY is off for this target).
+    /// Extensions may not call `UIApplication.shared` / `open(_:options:)` at compile time
+    /// (APPLICATION_EXTENSION_API_ONLY). Walk the responder chain to the host application and
+    /// invoke `openURL:options:completionHandler:` at runtime (the 1-arg `openURL:` is a no-op on iOS 18+).
     private func openHostURL(_ url: URL) {
+        typealias OpenURLFn = @convention(c) (AnyObject, Selector, NSURL, NSDictionary, AnyObject?) -> Void
+        let sel = NSSelectorFromString("openURL:options:completionHandler:")
+        guard let appClass = NSClassFromString("UIApplication") else { return }
         var responder: UIResponder? = self
         while let r = responder {
-            if let app = r as? UIApplication {
-                app.open(url, options: [:], completionHandler: nil)
+            if r.isKind(of: appClass), r.responds(to: sel) {
+                let imp = r.method(for: sel)
+                let fn = unsafeBitCast(imp, to: OpenURLFn.self)
+                fn(r, sel, url as NSURL, NSDictionary(), nil)
                 return
             }
             responder = r.next
