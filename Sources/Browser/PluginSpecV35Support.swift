@@ -100,7 +100,7 @@ enum PluginHostServices {
         let bodyObj: [String: Any] = ["model": model.isEmpty ? "gpt-4o-mini" : model, "messages": messages]
         req.httpBody = try? JSONSerialization.data(withJSONObject: bodyObj)
         do {
-            let (data, resp) = try await URLSession.shared.data(for: req)
+            let (data, resp) = try await ProfileNetworkSessions.shared.activeSession.data(for: req)
             let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
             guard (200..<300).contains(code) else {
                 return ["ok": false, "error": "LLM HTTP \(code)"]

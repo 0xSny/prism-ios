@@ -189,6 +189,7 @@ final class PrismSceneDelegate: UIResponder, UIWindowSceneDelegate {
         let state = PrismAppStateContainer.shared
         state.handoffService.pauseForBackground()
         state.tabManager.saveSessionImmediately()
+        state.tabManager.saveDownloadsNow()
         UserscriptStorageStore.shared.flushPending()
         // Ask for background time so the cache write and final sync are not cut off by suspension.
         let bgTask = BackgroundTaskToken()

@@ -127,7 +127,6 @@ final class PluginContentScriptEngine {
                     } catch {}
                   }
                   const s = document.createElement('style');
-                  s.setAttribute('data-prism-plugin-css', \(jsonLiteral(plugin.id)));
                   s.textContent = matched;
                   (document.head || document.documentElement).appendChild(s);
                 })();

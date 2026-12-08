@@ -9,9 +9,11 @@ enum MediaSnifferScripts {
     private static let runtimeToken = String(UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(12))
     static let messageEventName = "p_m_\(runtimeToken)"
     static let controlEventName = "p_c_\(runtimeToken)"
-    static let hookGuardSymbolKey = "p_g_\(runtimeToken)"
-    static let shieldGuardSymbolKey = "p_s_\(runtimeToken)"
-    static let imeGuardSymbolKey = "p_i_\(runtimeToken)"
+    static let ackEventName = "p_a_\(runtimeToken)"
+    /// Userscript GM relay between page-world (unsafeWindow) scripts and the isolated bridge.
+    static let gmRequestEventName = "p_q_\(runtimeToken)"
+    static let gmResponseEventName = "p_r_\(runtimeToken)"
+    static let gmMenuEventName = "p_n_\(runtimeToken)"
 
     static func controlEventDispatchJS(payloadJSON: String) -> String {
         let evJson = (try? JSONEncoder().encode(controlEventName)).flatMap { String(data: $0, encoding: .utf8) } ?? "\"\(controlEventName)\""
@@ -19,122 +21,112 @@ enum MediaSnifferScripts {
         return "document.dispatchEvent(new CustomEvent(\(evJson), { detail: \(detailJson) }));"
     }
 
-    static func mainWorldHookScriptSource(initialDevToolsEnabled: Bool) -> String {
-        let initialBool = initialDevToolsEnabled ? "true" : "false"
-        return """
-        (function() {
-          \(ProfileFingerprintBypass.jsBypassCheckSnippet)
-          const __guardSym = Symbol.for('\(hookGuardSymbolKey)');
-          if (document[__guardSym]) return;
+    /// Console / network capture for Mobile DevTools. Never part of the document-start scripts:
+    /// it is evaluated into the page world only while DevTools is open, so everyday browsing
+    /// carries no fetch/XHR/console hooks. Re-running it is a no-op (handshake, no DOM/window marker).
+    static let devToolsHookInstallJS: String = """
+    (function() {
+      \(ProfileFingerprintBypass.jsBypassCheckSnippet)
+      const __msgEvent = '\(messageEventName)';
+      const __ctrlEvent = '\(controlEventName)';
+      const __ackEvent = '\(ackEventName)';
+      let __alive = false;
+      const __onAck = () => { __alive = true; };
+      document.addEventListener(__ackEvent, __onAck, true);
+      try { document.dispatchEvent(new CustomEvent(__ctrlEvent, { detail: '{"devTools":true}' })); } catch (_) {}
+      document.removeEventListener(__ackEvent, __onAck, true);
+      if (__alive) return;
+
+      let devToolsEnabled = true;
+      document.addEventListener(__ctrlEvent, (e) => {
+        try {
+          const raw = e && e.detail;
+          if (typeof raw !== 'string') return;
+          const msg = JSON.parse(raw);
+          if (msg && typeof msg.devTools === 'boolean') {
+            devToolsEnabled = msg.devTools;
+            document.dispatchEvent(new CustomEvent(__ackEvent));
+          }
+        } catch (_) {}
+      }, true);
+
+      const post = (type, payload) => {
+        try {
+          document.dispatchEvent(new CustomEvent(__msgEvent, { detail: JSON.stringify({ type, payload }) }));
+        } catch (_) {}
+      };
+      // Proxies keep name/length/toString of the native functions.
+      const wrap = (fn, apply) => {
+        try { return new Proxy(fn, { apply }); } catch (_) { return null; }
+      };
+
+      ['log', 'warn', 'error', 'info'].forEach((lvl) => {
+        const orig = console[lvl];
+        if (typeof orig !== 'function') return;
+        const p = wrap(orig, (target, thisArg, args) => {
+          if (devToolsEnabled) {
+            try {
+              const msg = args.map((a) => {
+                if (typeof a === 'string') return a;
+                try { return JSON.stringify(a); } catch (_) { return String(a); }
+              }).join(' ');
+              post('console', { level: lvl, message: msg.slice(0, 600) });
+            } catch (_) {}
+          }
+          return Reflect.apply(target, thisArg, args);
+        });
+        if (p) console[lvl] = p;
+      });
+      window.addEventListener('error', (e) => {
+        if (devToolsEnabled) {
+          post('console', { level: 'error', message: String((e && e.message) || 'Script error').slice(0, 600) });
+        }
+      });
+
+      const origFetch = window.fetch;
+      if (typeof origFetch === 'function') {
+        const p = wrap(origFetch, (target, thisArg, args) => {
+          const result = Reflect.apply(target, thisArg, args);
+          if (!devToolsEnabled) return result;
           try {
-            Object.defineProperty(document, __guardSym, { value: 1, enumerable: false, configurable: false });
-          } catch (_) {
-            document[__guardSym] = 1;
-          }
+            const input = args[0];
+            const init = args[1];
+            const url = typeof input === 'string' ? input : (input && input.url ? input.url : String(input || ''));
+            const method = (init && init.method) ? String(init.method).toUpperCase() : ((input && input.method) ? String(input.method).toUpperCase() : 'GET');
+            const start = performance.now();
+            Promise.prototype.then.call(result,
+              (res) => post('network', { method, url, status: (res && res.status) || 0, durationMs: Math.round(performance.now() - start) }),
+              () => post('network', { method, url, status: 0, durationMs: Math.round(performance.now() - start) }));
+          } catch (_) {}
+          return result;
+        });
+        if (p) window.fetch = p;
+      }
 
-          const __msgEvent = '\(messageEventName)';
-          const __ctrlEvent = '\(controlEventName)';
-          let devToolsEnabled = \(initialBool);
-
-          document.addEventListener(__ctrlEvent, (e) => {
-            try {
-              const raw = e && e.detail;
-              if (typeof raw !== 'string') return;
-              const msg = JSON.parse(raw);
-              if (msg && typeof msg.devTools === 'boolean') {
-                devToolsEnabled = msg.devTools;
-              }
-            } catch (_) {}
-          }, true);
-
-          const post = (type, payload) => {
-            try {
-              document.dispatchEvent(new CustomEvent(__msgEvent, {
-                detail: JSON.stringify({ type, payload })
-              }));
-            } catch (_) {}
-          };
-
-          const mediaExtRegex = /\\.(mp4|m3u8|webm|mov|m4v|mp3|m4a)(\\?|#|$)/i;
-          const reportedMedia = new Set();
-          const reportMedia = (rawUrl) => {
-            if (!rawUrl || typeof rawUrl !== 'string') return;
-            if (!mediaExtRegex.test(rawUrl)) return;
-            let abs = rawUrl;
-            try { abs = new URL(rawUrl, location.href).href; } catch (_) {}
-            if (!/^https?:/i.test(abs)) return;
-            const m = abs.match(mediaExtRegex);
-            if (!m || reportedMedia.has(abs)) return;
-            reportedMedia.add(abs);
-            post('media', { url: abs, ext: m[1].toLowerCase(), title: document.title || location.hostname });
-          };
-
-          // Console Capture -> Mobile DevTools (fast path when DevTools closed)
-          ['log', 'warn', 'error', 'info'].forEach((lvl) => {
-            const orig = console[lvl];
-            if (typeof orig !== 'function') return;
-            console[lvl] = function(...args) {
-              if (devToolsEnabled) {
-                try {
-                  const msg = args.map((a) => {
-                    if (typeof a === 'string') return a;
-                    try { return JSON.stringify(a); } catch (_) { return String(a); }
-                  }).join(' ');
-                  post('console', { level: lvl, message: msg.slice(0, 600) });
-                } catch (_) {}
-              }
-              return orig.apply(console, args);
-            };
-          });
-          window.addEventListener('error', (e) => {
-            if (devToolsEnabled) {
-              post('console', { level: 'error', message: (e.message || 'Script error').slice(0, 600) });
-            }
-          });
-
-          // Fetch / XHR Hook -> Media Sniffer + Network DevTools on demand (WeakMap metadata, zero XHR property pollution)
-          const origFetch = window.fetch;
-          if (typeof origFetch === 'function') {
-            window.fetch = function(input, init) {
-              const url = typeof input === 'string' ? input : (input && input.url ? input.url : '');
-              reportMedia(url);
-              if (!devToolsEnabled) {
-                return origFetch.apply(this, arguments);
-              }
-              const start = performance.now();
-              const method = (init && init.method) ? String(init.method).toUpperCase() : 'GET';
-              return origFetch.apply(this, arguments).then((res) => {
-                post('network', { method, url, status: res.status || 200, durationMs: Math.round(performance.now() - start) });
-                return res;
-              }).catch((err) => {
-                post('network', { method, url, status: 0, durationMs: Math.round(performance.now() - start) });
-                throw err;
-              });
-            };
-          }
-
-          const xhrMeta = new WeakMap();
-          const origOpen = XMLHttpRequest.prototype.open;
-          const origSend = XMLHttpRequest.prototype.send;
-          XMLHttpRequest.prototype.open = function(method, url) {
-            const safeUrl = url ? String(url) : '';
-            reportMedia(safeUrl);
-            xhrMeta.set(this, { url: safeUrl, method: (method ? String(method) : 'GET').toUpperCase() });
-            return origOpen.apply(this, arguments);
-          };
-          XMLHttpRequest.prototype.send = function() {
-            if (devToolsEnabled) {
-              const meta = xhrMeta.get(this) || { url: '', method: 'GET' };
-              const start = performance.now();
-              this.addEventListener('loadend', () => {
-                post('network', { method: meta.method, url: meta.url, status: this.status || 0, durationMs: Math.round(performance.now() - start) });
-              }, { once: true });
-            }
-            return origSend.apply(this, arguments);
-          };
-        })();
-        """
-    }
+      const xhrMeta = new WeakMap();
+      const proto = XMLHttpRequest.prototype;
+      const pOpen = wrap(proto.open, (target, thisArg, args) => {
+        try {
+          xhrMeta.set(thisArg, { url: args[1] ? String(args[1]) : '', method: (args[0] ? String(args[0]) : 'GET').toUpperCase() });
+        } catch (_) {}
+        return Reflect.apply(target, thisArg, args);
+      });
+      const pSend = wrap(proto.send, (target, thisArg, args) => {
+        if (devToolsEnabled) {
+          try {
+            const meta = xhrMeta.get(thisArg) || { url: '', method: 'GET' };
+            const start = performance.now();
+            thisArg.addEventListener('loadend', () => {
+              post('network', { method: meta.method, url: meta.url, status: thisArg.status || 0, durationMs: Math.round(performance.now() - start) });
+            }, { once: true });
+          } catch (_) {}
+        }
+        return Reflect.apply(target, thisArg, args);
+      });
+      if (pOpen) proto.open = pOpen;
+      if (pSend) proto.send = pSend;
+    })();
+    """
 
     static let isolatedBridgeScriptSource = """
     (function() {
@@ -145,10 +137,10 @@ enum MediaSnifferScripts {
         } catch (e) {}
       };
 
-      // The page world can dispatch this event too, so only low-trust telemetry is relayed.
-      // Anything that grants capability (user gestures, passwords, video state) is produced
-      // here in the isolated world and never accepted from the page.
-      const __pageRelayTypes = new Set(['media', 'console', 'network']);
+      // The page world can dispatch this event too, so only DevTools telemetry is relayed
+      // (it comes from the on-demand DevTools hook). Anything that grants capability (user
+      // gestures, media, passwords, video state) is produced here and never accepted from the page.
+      const __pageRelayTypes = new Set(['console', 'network']);
       document.addEventListener(__msgEvent, (e) => {
         try {
           const raw = e && e.detail;
@@ -157,6 +149,20 @@ enum MediaSnifferScripts {
           if (msg && __pageRelayTypes.has(msg.type) && msg.payload && typeof msg.payload === 'object') {
             post(msg.type, msg.payload);
           }
+        } catch (_) {}
+      }, true);
+
+      // Userscript GM relay: page-world (unsafeWindow) scripts post requests as DOM events so the
+      // page world never gets a message handler (and thus never a `window.webkit`). The bridge
+      // token inside each request is still verified natively.
+      document.addEventListener('\(gmRequestEventName)', (e) => {
+        try {
+          const raw = e && e.detail;
+          if (typeof raw !== 'string' || raw.length > 8388608) return;
+          const msg = JSON.parse(raw);
+          if (!msg || typeof msg !== 'object' || typeof msg.action !== 'string') return;
+          msg.__viaPage = true;
+          window.webkit.messageHandlers.prismGmBridge.postMessage(msg);
         } catch (_) {}
       }, true);
 
@@ -185,6 +191,18 @@ enum MediaSnifferScripts {
         reportedMedia.add(abs);
         post('media', { url: abs, ext: m[1].toLowerCase(), title: document.title || location.hostname });
       };
+
+      // Media sniffing without touching fetch/XHR: Resource Timing sees every request the
+      // document makes (fetch, XHR, <video>, HLS segments) and is readable from this world.
+      try {
+        if (typeof PerformanceObserver === 'function') {
+          const __po = new PerformanceObserver((list) => {
+            const entries = list.getEntries();
+            for (let i = 0; i < entries.length; i += 1) reportMedia(entries[i].name);
+          });
+          __po.observe({ type: 'resource', buffered: true });
+        }
+      } catch (_) {}
 
       // O(1) Live video tracking — only emit when video state changes or playing progress advances
       let lastVideoKey = '';
@@ -401,13 +419,7 @@ enum MediaSnifferScripts {
     static let imeCodeMirrorHealerSource = """
     (() => {
       \(ProfileFingerprintBypass.jsBypassCheckSnippet)
-      const __imeSym = Symbol.for('\(imeGuardSymbolKey)');
-      if (document[__imeSym]) return;
-      try {
-        Object.defineProperty(document, __imeSym, { value: 1, enumerable: false, configurable: false });
-      } catch (_) {
-        document[__imeSym] = 1;
-      }
+      // Injected once per document as a WKUserScript, so no re-entry guard (and no marker on document).
 
       const composingTargets = new WeakSet();
       const recentComposedTargets = new WeakSet();

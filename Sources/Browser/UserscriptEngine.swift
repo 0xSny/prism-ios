@@ -213,93 +213,6 @@ enum UserscriptMetaParser {
             .map { jsEscape(String($0)) }
             .joined(separator: any)
     }
-
-    static func matchesURL(_ meta: UserscriptMeta, urlString: String) -> Bool {
-        guard let parsed = URL(string: urlString),
-              let scheme = parsed.scheme?.lowercased(),
-              scheme == "http" || scheme == "https" else {
-            return false
-        }
-        let href = parsed.absoluteString
-        for ex in meta.excludes {
-            if matchPattern(ex, urlString: href, parsed: parsed) { return false }
-        }
-        for m in meta.matches {
-            if matchPattern(m, urlString: href, parsed: parsed) { return true }
-        }
-        for inc in meta.includes {
-            if matchPattern(inc, urlString: href, parsed: parsed) { return true }
-        }
-        return false
-    }
-
-    static func matchPattern(_ rawPattern: String, urlString: String, parsed: URL) -> Bool {
-        let trimmed = rawPattern.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return false }
-        if trimmed == "*" || trimmed == "<all_urls>" || trimmed == "*://*/*" {
-            return true
-        }
-        if trimmed.hasPrefix("/"), let lastSlash = trimmed.lastIndex(of: "/"), lastSlash > trimmed.startIndex {
-            let body = String(trimmed[trimmed.index(after: trimmed.startIndex)..<lastSlash])
-            let flags = String(trimmed[trimmed.index(after: lastSlash)...])
-            var opts: NSRegularExpression.Options = []
-            if flags.contains("i") { opts.insert(.caseInsensitive) }
-            if flags.contains("m") { opts.insert(.anchorsMatchLines) }
-            if flags.contains("s") { opts.insert(.dotMatchesLineSeparators) }
-            if let re = try? NSRegularExpression(pattern: body, options: opts) {
-                let ns = urlString as NSString
-                return re.firstMatch(in: urlString, range: NSRange(location: 0, length: ns.length)) != nil
-            }
-            return false
-        }
-
-        if let schemeSplit = trimmed.range(of: "://") {
-            let schemePat = String(trimmed[..<schemeSplit.lowerBound]).lowercased()
-            let rest = String(trimmed[schemeSplit.upperBound...])
-            let slashIdx = rest.firstIndex(of: "/") ?? rest.endIndex
-            let hostPat = String(rest[..<slashIdx]).lowercased()
-            let pathPat = slashIdx < rest.endIndex ? String(rest[slashIdx...]) : "/*"
-
-            if schemePat != "*", parsed.scheme?.lowercased() != schemePat {
-                return false
-            }
-            let actualHost = (parsed.host ?? "").lowercased()
-            if hostPat == "*" {
-                // Match any host
-            } else if hostPat.hasPrefix("*.") {
-                let bare = String(hostPat.dropFirst(2))
-                if actualHost != bare && !actualHost.hasSuffix(".\(bare)") {
-                    return false
-                }
-            } else if hostPat.contains("*") {
-                let regexStr = "^\(wildcardToRegex(hostPat))$"
-                if actualHost.range(of: regexStr, options: [.regularExpression, .caseInsensitive]) == nil {
-                    return false
-                }
-            } else {
-                let patHostNoPort = hostPat.replacingOccurrences(of: #":\d+$"#, with: "", options: .regularExpression)
-                if actualHost != patHostNoPort {
-                    return false
-                }
-            }
-
-            let pathAndQuery = (parsed.path.isEmpty ? "/" : parsed.path) + (parsed.query.map { "?\($0)" } ?? "")
-            let fullPath = pathAndQuery + (parsed.fragment.map { "#\($0)" } ?? "")
-            let pathRegex = "^\(wildcardToRegex(pathPat))$"
-            return fullPath.range(of: pathRegex, options: .regularExpression) != nil
-                || pathAndQuery.range(of: pathRegex, options: .regularExpression) != nil
-        }
-
-        let wildcardRegex = "^\(wildcardToRegex(trimmed))$"
-        return urlString.range(of: wildcardRegex, options: [.regularExpression, .caseInsensitive]) != nil
-    }
-
-    private static func wildcardToRegex(_ pattern: String) -> String {
-        pattern
-            .split(separator: "*", omittingEmptySubsequences: false)
-            .map { NSRegularExpression.escapedPattern(for: String($0)) }
-            .joined(separator: ".*")
-    }
 }
 
 final class UserscriptStorageStore {
@@ -690,6 +603,58 @@ final class UserscriptRuntime {
         let scriptNameJson = (try? JSONSerialization.data(withJSONObject: [item.meta.name])).flatMap { String(data: $0, encoding: .utf8) } ?? "[\"Script\"]"
         let profileIdJson = (try? JSONSerialization.data(withJSONObject: [profileId])).flatMap { String(data: $0, encoding: .utf8) } ?? "[\"default\"]"
         let tokenJson = (try? JSONSerialization.data(withJSONObject: [bridgeToken ?? ""])).flatMap { String(data: $0, encoding: .utf8) } ?? "[\"\"]"
+        // Isolated-world scripts talk to native directly; their registry lives on the isolated
+        // world's window, which page scripts cannot see.
+        let isolatedWorldGmTransport = """
+          if (!window.__prismGmXhrCallbacks) {
+            window.__prismGmXhrCallbacks = new Map();
+            window.__prismGmXhrCallback = function(reqId, payload) {
+              const cb = window.__prismGmXhrCallbacks.get(reqId);
+              if (!cb) return;
+              window.__prismGmXhrCallbacks.delete(reqId);
+              cb(payload);
+            };
+          }
+          const __xhrCbs = window.__prismGmXhrCallbacks;
+          window.__prismGmMenuInvoke = window.__prismGmMenuInvoke || function(menuId) {
+            for (const fn of (window.__prismGmMenuHandlers || [])) { try { fn(menuId); } catch {} }
+          };
+          window.__prismGmMenuHandlers = window.__prismGmMenuHandlers || [];
+          window.__prismGmMenuHandlers.push(__runMenu);
+          const __post = (action, payload) => {
+            try {
+              window.webkit?.messageHandlers?.prismGmBridge?.postMessage(Object.assign({ action, scriptId: __scriptId, profileId: __profileId, token: __bridgeToken }, payload || {}));
+            } catch {}
+          };
+        """
+        // Page-world (unsafeWindow / @inject-into page) scripts: no message handler and no globals
+        // in the page world (that would expose `window.webkit`). Requests and replies travel as
+        // DOM events with per-launch random names, relayed by the isolated bridge script.
+        let pageWorldGmTransport = """
+          const __CE = CustomEvent;
+          const __dispatch = EventTarget.prototype.dispatchEvent;
+          const __xhrCbs = new Map();
+          document.addEventListener('\(MediaSnifferScripts.gmResponseEventName)', (e) => {
+            try {
+              const raw = e && e.detail;
+              if (typeof raw !== 'string') return;
+              const m = JSON.parse(raw);
+              const cb = m && __xhrCbs.get(m.reqId);
+              if (!cb) return;
+              __xhrCbs.delete(m.reqId);
+              cb(m.payload);
+            } catch {}
+          }, true);
+          document.addEventListener('\(MediaSnifferScripts.gmMenuEventName)', (e) => {
+            if (e && typeof e.detail === 'string') __runMenu(e.detail);
+          }, true);
+          const __post = (action, payload) => {
+            try {
+              const msg = Object.assign({ action, scriptId: __scriptId, profileId: __profileId, token: __bridgeToken }, payload || {});
+              __dispatch.call(document, new __CE('\(MediaSnifferScripts.gmRequestEventName)', { detail: JSON.stringify(msg) }));
+            } catch {}
+          };
+        """
         let trustedTypesShim = (!isPageBridged) ? """
           try {
             if (window.trustedTypes && window.trustedTypes.createPolicy) {
@@ -719,29 +684,11 @@ final class UserscriptRuntime {
           let __menuSeq = 0;
           \(trustedTypesShim)
 
-          if (!window.__prismGmXhrCallbacks) {
-            window.__prismGmXhrCallbacks = new Map();
-            window.__prismGmXhrCallback = function(reqId, payload) {
-              const cb = window.__prismGmXhrCallbacks.get(reqId);
-              if (!cb) return;
-              window.__prismGmXhrCallbacks.delete(reqId);
-              cb(payload);
-            };
-          }
-          window.__prismGmMenuInvoke = window.__prismGmMenuInvoke || function(menuId) {
-            for (const fn of (window.__prismGmMenuHandlers || [])) { try { fn(menuId); } catch {} }
-          };
-          window.__prismGmMenuHandlers = window.__prismGmMenuHandlers || [];
-          window.__prismGmMenuHandlers.push((menuId) => {
-            const cb = __menuCbs.get(menuId);
+          const __runMenu = (menuId) => {
+            const cb = __menuCbs.get(String(menuId));
             if (typeof cb === 'function') { try { cb(); } catch {} }
-          });
-
-          const __post = (action, payload) => {
-            try {
-              window.webkit?.messageHandlers?.prismGmBridge?.postMessage(Object.assign({ action, scriptId: __scriptId, profileId: __profileId, token: __bridgeToken }, payload || {}));
-            } catch {}
           };
+          \(isPageBridged ? pageWorldGmTransport : isolatedWorldGmTransport)
 
           const __notifyListeners = (key, oldVal, newVal, remote) => {
             for (const entry of __listeners.values()) {
@@ -832,12 +779,12 @@ final class UserscriptRuntime {
             const d = typeof urlOrDetails === 'string' ? { url: urlOrDetails, name: maybeName } : Object.assign({}, urlOrDetails || {});
             if (!d.url) { try { d.onerror && d.onerror({ error: 'Invalid URL' }); } catch {} return { abort: () => {} }; }
             const reqId = 'dl_' + Math.random().toString(36).slice(2) + Date.now();
-            window.__prismGmXhrCallbacks.set(reqId, (res) => {
+            __xhrCbs.set(reqId, (res) => {
               if (res && res.ok) { try { d.onload && d.onload(res); } catch {} }
               else { try { d.onerror && d.onerror(res || { error: 'Download failed' }); } catch {} }
             });
             __post('download', { reqId, url: String(d.url), name: d.name ? String(d.name) : null, headers: d.headers || {}, referer: location.href });
-            return { abort: () => { window.__prismGmXhrCallbacks.delete(reqId); } };
+            return { abort: () => { __xhrCbs.delete(reqId); } };
           };
           const GM_log = (...args) => { console.log('[Prism Userscript]', ...args); };
           const GM_xmlhttpRequest = (details) => {
@@ -847,7 +794,7 @@ final class UserscriptRuntime {
             }
             let aborted = false;
             const reqId = 'xhr_' + Math.random().toString(36).slice(2) + Date.now();
-            window.__prismGmXhrCallbacks.set(reqId, (res) => {
+            __xhrCbs.set(reqId, (res) => {
               if (aborted) return;
               if (!res || !res.ok) {
                 try { details.onerror && details.onerror(res || { status: 0, error: 'Network error' }); } catch {}
@@ -895,7 +842,7 @@ final class UserscriptRuntime {
               responseType: details.responseType || 'text',
               anonymous: Boolean(details.anonymous),
             });
-            return { abort: () => { aborted = true; window.__prismGmXhrCallbacks.delete(reqId); } };
+            return { abort: () => { aborted = true; __xhrCbs.delete(reqId); } };
           };
           const GM = {
             info: GM_info,

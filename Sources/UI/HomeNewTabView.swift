@@ -243,7 +243,7 @@ struct HomeNewTabView: View {
             return
         }
         do {
-            let (data, _) = try await URLSession.shared.data(from: url)
+            let (data, _) = try await ProfileNetworkSessions.shared.activeSession.data(from: url)
             if let root = try JSONSerialization.jsonObject(with: data) as? [String: Any],
                let cur = root["current"] as? [String: Any],
                let t = cur["temperature_2m"] as? Double {
@@ -362,7 +362,7 @@ private struct WeatherCityPickerSheet: View {
               let url = URL(string: "https://geocoding-api.open-meteo.com/v1/search?name=\(encoded)&count=6&language=\(L10n.isEnglish ? "en" : "zh")") else {
             return
         }
-        if let (data, _) = try? await URLSession.shared.data(from: url),
+        if let (data, _) = try? await ProfileNetworkSessions.shared.activeSession.data(from: url),
            let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
            let arr = root["results"] as? [[String: Any]],
            clean == searchQuery.trimmingCharacters(in: .whitespacesAndNewlines) {
@@ -381,7 +381,7 @@ private struct WeatherCityPickerSheet: View {
         locating = true
         defer { locating = false }
         if let url = URL(string: "https://ipapi.co/json/"),
-           let (data, _) = try? await URLSession.shared.data(from: url),
+           let (data, _) = try? await ProfileNetworkSessions.shared.activeSession.data(from: url),
            let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
            let city = obj["city"] as? String,
            let lat = obj["latitude"] as? Double,

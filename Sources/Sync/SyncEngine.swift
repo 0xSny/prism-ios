@@ -462,7 +462,7 @@ final class SyncEngine: ObservableObject {
                 "wipeOldCiphertext": true,
                 "deviceName": UIDevice.current.name,
                 "platform": "ios",
-                "appVersion": (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "1.2.5",
+                "appVersion": (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "1.2.6",
             ]
 
             let cleanRec = recoveryKey.trimmingCharacters(in: .whitespacesAndNewlines)

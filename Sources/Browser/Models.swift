@@ -643,6 +643,8 @@ struct DownloadRecord: Identifiable, Equatable {
     var status: DownloadStatus
     var errorMessage: String?
     var createdAt: Date
+    /// Started from a private tab: kept in memory only, never written to the downloads list on disk.
+    var isPrivate: Bool = false
 
     enum DownloadStatus: String, Equatable {
         case downloading

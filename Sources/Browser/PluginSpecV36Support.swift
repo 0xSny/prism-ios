@@ -2188,9 +2188,12 @@ html[data-prism-surface="popover"] .pui-list { max-height: 235px; }
     }
   } catch {}
 
+  // Our own injected nodes are tracked by identity, never by a DOM attribute.
+  const _glassNodes = new WeakSet();
+
   function createClosedGlassHost(tag, displayStyle) {
     const host = D.createElement(tag || 'div');
-    host.setAttribute('data-prism-glass', '1');
+    _glassNodes.add(host);
     host.style.cssText = 'all:initial;display:' + (displayStyle || 'block') + ';';
     const shadow = host.attachShadow({ mode: 'closed' });
     const sheet = getSharedSheet();
@@ -2207,7 +2210,7 @@ html[data-prism-surface="popover"] .pui-list { max-height: 235px; }
 
   function isGlassNode(n) {
     if (!n || n.nodeType !== 1) return false;
-    return Boolean(n.hasAttribute && n.hasAttribute('data-prism-glass'));
+    return _glassNodes.has(n);
   }
 
   // Shared debounced MutationObserver & refresh loop
@@ -2875,6 +2878,11 @@ html[data-prism-surface="popover"] .pui-list { max-height: 235px; }
   }
 
   // 7. prismPage.filterItems(options)
+  // Per-document random attribute names: no stable, attributable markers in the page DOM.
+  const _attrSeed = Math.random().toString(36).slice(2, 8);
+  const _A_HIDDEN = 'data-h' + _attrSeed;
+  const _A_HL = 'data-l' + _attrSeed;
+  const _A_DIM = 'data-d' + _attrSeed;
   function filterItems(opts) {
     const o = opts || {};
     if (!o.selector || !F(o.match)) return { destroy: () => {}, refresh: () => {} };
@@ -2885,9 +2893,9 @@ html[data-prism-surface="popover"] .pui-list { max-height: 235px; }
     const trackedEls = new Set();
 
     _filterStyleRules.set(fid, [
-      '[data-prism-hidden="1"]{display:none!important;}',
-      '[data-prism-hl="1"]{border-left:3px solid #6366f1!important;background:rgba(99,102,241,0.10)!important;}',
-      '[data-prism-dim="1"]{opacity:0.56!important;}',
+      '[' + _A_HIDDEN + '="1"]{display:none!important;}',
+      '[' + _A_HL + '="1"]{border-left:3px solid #6366f1!important;background:rgba(99,102,241,0.10)!important;}',
+      '[' + _A_DIM + '="1"]{opacity:0.56!important;}',
     ].join('\n'));
     syncDocumentAdoptedSheet();
 
@@ -2921,25 +2929,25 @@ html[data-prism-surface="popover"] .pui-list { max-height: 235px; }
         const res = o.match(makeElementCtx(el)) || {};
         const action = res.action || 'show';
 
-        if (res.dim) el.setAttribute('data-prism-dim', '1');
-        else el.removeAttribute('data-prism-dim');
+        if (res.dim) el.setAttribute(_A_DIM, '1');
+        else el.removeAttribute(_A_DIM);
 
-        if (res.highlight) el.setAttribute('data-prism-hl', '1');
-        else el.removeAttribute('data-prism-hl');
+        if (res.highlight) el.setAttribute(_A_HL, '1');
+        else el.removeAttribute(_A_HL);
 
         if (action === 'hide') {
           clearCollapse(el);
-          el.setAttribute('data-prism-hidden', '1');
+          el.setAttribute(_A_HIDDEN, '1');
           hiddenCount += 1;
           matchedCount += 1;
         } else if (action === 'collapse') {
           matchedCount += 1;
           if (tempExpanded.has(el)) {
             clearCollapse(el);
-            el.removeAttribute('data-prism-hidden');
+            el.removeAttribute(_A_HIDDEN);
             continue;
           }
-          el.setAttribute('data-prism-hidden', '1');
+          el.setAttribute(_A_HIDDEN, '1');
           hiddenCount += 1;
           collapsedCount += 1;
           if (!collapseBars.has(el)) {
@@ -2957,7 +2965,7 @@ html[data-prism-surface="popover"] .pui-list { max-height: 235px; }
                 variant: 'ghost',
                 onClick: () => {
                   tempExpanded.add(el);
-                  el.removeAttribute('data-prism-hidden');
+                  el.removeAttribute(_A_HIDDEN);
                   clearCollapse(el);
                 },
               }),
@@ -2966,7 +2974,7 @@ html[data-prism-surface="popover"] .pui-list { max-height: 235px; }
           }
         } else {
           clearCollapse(el);
-          el.removeAttribute('data-prism-hidden');
+          el.removeAttribute(_A_HIDDEN);
         }
       }
 
@@ -2985,9 +2993,9 @@ html[data-prism-surface="popover"] .pui-list { max-height: 235px; }
         syncDocumentAdoptedSheet();
         for (const el of Array.from(trackedEls)) {
           clearCollapse(el);
-          el.removeAttribute('data-prism-hidden');
-          el.removeAttribute('data-prism-hl');
-          el.removeAttribute('data-prism-dim');
+          el.removeAttribute(_A_HIDDEN);
+          el.removeAttribute(_A_HL);
+          el.removeAttribute(_A_DIM);
         }
         trackedEls.clear();
       },
@@ -3140,7 +3148,7 @@ html[data-prism-surface="popover"] .pui-list { max-height: 235px; }
       } else {
         if (!sentinelHost && typeof IntersectionObserver === 'function') {
           const sentinel = D.createElement('div');
-          sentinel.setAttribute('data-prism-glass', '1');
+          _glassNodes.add(sentinel);
           sentinel.style.cssText = 'height:8px;width:100%;pointer-events:none;';
           insertAtPosition(cont, sentinel, 'after');
           sentinelHost = sentinel;

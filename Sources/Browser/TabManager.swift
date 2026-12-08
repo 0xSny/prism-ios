@@ -55,6 +55,12 @@ final class BrowserTab: ObservableObject, Identifiable {
     var networkLogs: [NetworkLogEntry] = []
 
     var webView: WKWebView?
+    /// Back/forward list + scroll position captured when the WebView is discarded (hibernate) or
+    /// read from disk at cold start; consumed by the next lazy wake instead of a fresh load.
+    var pendingInteractionState: Data?
+    var interactionStateDirty: Bool = false
+    /// Opened by a page (`window.open` / target=_blank) — the only tabs a page may close.
+    var isPopup: Bool = false
     var topBackdropColor: UIColor?
     var pendingSeekSeconds: Double? = nil
     var lastCleanedRedirectURL: String? = nil
@@ -107,6 +113,10 @@ final class BrowserTab: ObservableObject, Identifiable {
         backObservation = nil
         forwardObservation = nil
         if let wv = webView {
+            if let state = wv.interactionState as? Data {
+                pendingInteractionState = state
+                interactionStateDirty = true
+            }
             wv.stopLoading()
             wv.navigationDelegate = nil
             wv.uiDelegate = nil
@@ -265,7 +275,12 @@ final class TabManager: NSObject, ObservableObject, WKNavigationDelegate, WKUIDe
             UserDefaults.standard.set(translationTargetLang, forKey: "prism.translationTargetLang")
         }
     }
-    @Published var downloads: [DownloadRecord] = []
+    @Published var downloads: [DownloadRecord] = [] {
+        didSet {
+            guard !isLoadingDownloads else { return }
+            scheduleDownloadsSave()
+        }
+    }
     @Published var activeTabMenuCommands: [UserscriptMenuCommand] = []
     private var menuCommandsByTabId: [String: [UserscriptMenuCommand]] = [:]
     private var autoTranslateDismissedHosts = Set<String>()
@@ -284,18 +299,6 @@ final class TabManager: NSObject, ObservableObject, WKNavigationDelegate, WKUIDe
     )
     private static let cachedShieldOffScript = WKUserScript(
         source: AppJumpShield.antiHijackScriptSource(enabled: false),
-        injectionTime: .atDocumentStart,
-        forMainFrameOnly: false,
-        in: .page
-    )
-    private static let cachedMainWorldHookOnScript = WKUserScript(
-        source: MediaSnifferScripts.mainWorldHookScriptSource(initialDevToolsEnabled: true),
-        injectionTime: .atDocumentStart,
-        forMainFrameOnly: false,
-        in: .page
-    )
-    private static let cachedMainWorldHookOffScript = WKUserScript(
-        source: MediaSnifferScripts.mainWorldHookScriptSource(initialDevToolsEnabled: false),
         injectionTime: .atDocumentStart,
         forMainFrameOnly: false,
         in: .page
@@ -346,8 +349,25 @@ final class TabManager: NSObject, ObservableObject, WKNavigationDelegate, WKUIDe
         return base.appendingPathComponent("tabs-session.json")
     }()
 
+    private let tabStatesDirectory: URL = {
+        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        let dir = base.appendingPathComponent("tab-states", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }()
+
+    private let downloadsFileURL: URL = {
+        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        return base.appendingPathComponent("downloads.json")
+    }()
+    private var downloadsSaveTask: Task<Void, Never>?
+    private var isLoadingDownloads = false
+
     override init() {
         super.init()
+        loadPersistedDownloads()
         URLCache.shared = URLCache(memoryCapacity: 64 * 1024 * 1024, diskCapacity: 256 * 1024 * 1024)
         isApplyingRemoteSettings = true
         defer { isApplyingRemoteSettings = false }
@@ -636,7 +656,142 @@ final class TabManager: NSObject, ObservableObject, WKNavigationDelegate, WKUIDe
               let url = URL(string: tab.urlString), !tab.urlString.isEmpty else {
             return
         }
-        load(url: url, in: tab)
+        let state = tab.pendingInteractionState ?? (tab.isPrivate ? nil : readInteractionState(for: tab.id))
+        guard let state else {
+            load(url: url, in: tab)
+            return
+        }
+        // Restore the whole back/forward list and scroll position instead of a cold reload.
+        let profile = profileFor(id: tab.profileId)
+        ensureAutoGeoAlignedIfNeeded(for: profile, force: false)
+        let webView = ensureWebView(for: tab)
+        tab.pendingInteractionState = nil
+        tab.loadError = nil
+        applyWebDarkAppearance(to: webView, url: url)
+        webView.interactionState = state
+        // Undecodable/foreign state leaves the WebView empty: fall back to a normal load.
+        Task { @MainActor [weak self, weak tab, weak webView] in
+            try? await Task.sleep(nanoseconds: 600_000_000)
+            guard let self, let tab, let webView, tab.webView === webView,
+                  webView.url == nil, !webView.isLoading, webView.backForwardList.currentItem == nil else { return }
+            self.load(url: url, in: tab)
+        }
+    }
+
+    // MARK: - Download records persistence
+
+    private struct PersistedDownloadRecord: Codable {
+        var id: UUID
+        var filename: String
+        var sourceURL: String
+        /// Path relative to the Downloads folder (the container path changes across updates).
+        var relativePath: String?
+        var byteCount: Int64
+        var status: String
+        var errorMessage: String?
+        var createdAt: Date
+    }
+
+    private func loadPersistedDownloads() {
+        guard let data = try? Data(contentsOf: downloadsFileURL),
+              let saved = try? JSONDecoder().decode([PersistedDownloadRecord].self, from: data) else { return }
+        let dir = DownloadPaths.downloadsDirectory
+        var records: [DownloadRecord] = []
+        for item in saved {
+            let local = item.relativePath.map { dir.appendingPathComponent($0) }
+            var status = DownloadRecord.DownloadStatus(rawValue: item.status) ?? .failed
+            var err = item.errorMessage
+            if status == .downloading {
+                // The app was terminated mid-download; WKDownload/URLSession tasks do not survive that.
+                status = .failed
+                err = L10n.t("下载已中断", "Download interrupted")
+            }
+            if status == .completed {
+                guard let local, FileManager.default.fileExists(atPath: local.path) else { continue }
+            }
+            records.append(DownloadRecord(
+                id: item.id,
+                filename: item.filename,
+                sourceURL: item.sourceURL,
+                localURL: status == .completed ? local : nil,
+                byteCount: item.byteCount,
+                status: status,
+                errorMessage: err,
+                createdAt: item.createdAt
+            ))
+        }
+        isLoadingDownloads = true
+        downloads = records
+        isLoadingDownloads = false
+    }
+
+    private func scheduleDownloadsSave() {
+        downloadsSaveTask?.cancel()
+        downloadsSaveTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 500_000_000)
+            guard !Task.isCancelled else { return }
+            self?.saveDownloadsNow()
+        }
+    }
+
+    func saveDownloadsNow() {
+        downloadsSaveTask?.cancel()
+        downloadsSaveTask = nil
+        let dir = DownloadPaths.downloadsDirectory.standardizedFileURL.resolvingSymlinksInPath().path
+        let items = downloads.filter { !$0.isPrivate }.prefix(300).map { rec -> PersistedDownloadRecord in
+            var rel: String?
+            if let local = rec.localURL?.standardizedFileURL.resolvingSymlinksInPath().path, local.hasPrefix(dir + "/") {
+                rel = String(local.dropFirst(dir.count + 1))
+            }
+            return PersistedDownloadRecord(
+                id: rec.id,
+                filename: rec.filename,
+                sourceURL: rec.sourceURL,
+                relativePath: rel,
+                byteCount: rec.byteCount,
+                status: rec.status.rawValue,
+                errorMessage: rec.errorMessage,
+                createdAt: rec.createdAt
+            )
+        }
+        guard let data = try? JSONEncoder().encode(Array(items)) else { return }
+        let url = downloadsFileURL
+        DispatchQueue.global(qos: .utility).async {
+            try? data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+        }
+    }
+
+    private func interactionStateURL(for id: UUID) -> URL {
+        tabStatesDirectory.appendingPathComponent("\(id.uuidString).state")
+    }
+
+    private func readInteractionState(for id: UUID) -> Data? {
+        try? Data(contentsOf: interactionStateURL(for: id))
+    }
+
+    /// Writes back/forward state for live (or freshly hibernated) normal tabs and prunes
+    /// files of tabs that no longer exist. Private tabs are never written to disk.
+    private func persistInteractionStates(for normalTabs: [BrowserTab]) {
+        var writes: [(URL, Data)] = []
+        for tab in normalTabs {
+            if let wv = tab.webView, let state = wv.interactionState as? Data {
+                writes.append((interactionStateURL(for: tab.id), state))
+            } else if tab.interactionStateDirty, let state = tab.pendingInteractionState {
+                writes.append((interactionStateURL(for: tab.id), state))
+            }
+            tab.interactionStateDirty = false
+        }
+        let keep = Set(normalTabs.map { "\($0.id.uuidString).state" })
+        let dir = tabStatesDirectory
+        DispatchQueue.global(qos: .utility).async {
+            for (url, data) in writes {
+                try? data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+            }
+            let existing = (try? FileManager.default.contentsOfDirectory(atPath: dir.path)) ?? []
+            for name in existing where !keep.contains(name) {
+                try? FileManager.default.removeItem(at: dir.appendingPathComponent(name))
+            }
+        }
     }
 
     func scheduleSessionSave() {
@@ -677,6 +832,7 @@ final class TabManager: NSObject, ObservableObject, WKNavigationDelegate, WKUIDe
         if let data = try? JSONEncoder().encode(state) {
             try? data.write(to: sessionFileURL, options: .atomic)
         }
+        persistInteractionStates(for: normal)
     }
 
     private func recordClosedTabIfEligible(_ tab: BrowserTab) {
@@ -894,15 +1050,16 @@ final class TabManager: NSObject, ObservableObject, WKNavigationDelegate, WKUIDe
         }
     }
 
+    /// DevTools capture hooks exist in a page only while DevTools is open: they are evaluated into
+    /// the page world on demand (and on each commit while open), never as a document-start script.
     func setDevToolsActive(_ active: Bool) {
+        guard devToolsActive != active else { return }
         devToolsActive = active
-        let js = MediaSnifferScripts.controlEventDispatchJS(payloadJSON: "{\"devTools\":\(active ? "true" : "false")}")
-        let profiles = syncEngine?.profiles ?? [.defaultProfile]
+        let js = active
+            ? MediaSnifferScripts.devToolsHookInstallJS
+            : MediaSnifferScripts.controlEventDispatchJS(payloadJSON: "{\"devTools\":false}")
         for tab in tabs {
-            guard let webView = tab.webView else { continue }
-            let profile = profiles.first(where: { $0.id == tab.profileId }) ?? .defaultProfile
-            configureUserScripts(on: webView.configuration.userContentController, profile: profile, initialURL: webView.url ?? URL(string: tab.urlString), tab: tab, force: true)
-            webView.evaluateJavaScript(js, in: nil, in: .page, completionHandler: nil)
+            tab.webView?.evaluateJavaScript(js, in: nil, in: .page, completionHandler: nil)
         }
     }
 
@@ -1169,6 +1326,7 @@ final class TabManager: NSObject, ObservableObject, WKNavigationDelegate, WKUIDe
         let req = makeNavigationRequest(for: url, profile: profile)
         let effectiveURL = req.url ?? url
         let webView = ensureWebView(for: tab)
+        tab.pendingInteractionState = nil
         tab.isNewTab = false
         tab.urlString = effectiveURL.absoluteString
         tab.isTranslated = false
@@ -1183,19 +1341,30 @@ final class TabManager: NSObject, ObservableObject, WKNavigationDelegate, WKUIDe
         webView.load(req)
     }
 
-    func ensureWebView(for tab: BrowserTab) -> WKWebView {
+    /// `popupConfiguration` is the configuration WebKit hands to `createWebViewWith`; the popup must be
+    /// built from it (that is what keeps `window.opener` and the opener's data store). It gets its
+    /// own user content controller so the opener and the popup never share (or tear down) handlers.
+    func ensureWebView(for tab: BrowserTab, popupConfiguration: WKWebViewConfiguration? = nil) -> WKWebView {
         if let existing = tab.webView {
             return existing
         }
         let profile = (syncEngine?.profiles ?? [.defaultProfile]).first(where: { $0.id == tab.profileId }) ?? .defaultProfile
-        let config = WKWebViewConfiguration()
-        config.websiteDataStore = ProfileDataStoreRegistry.shared.dataStore(for: profile, isPrivate: tab.isPrivate)
+        let config: WKWebViewConfiguration
+        if let popupConfiguration {
+            config = popupConfiguration
+            config.userContentController = WKUserContentController()
+        } else {
+            config = WKWebViewConfiguration()
+            config.websiteDataStore = ProfileDataStoreRegistry.shared.dataStore(for: profile, isPrivate: tab.isPrivate)
+        }
         config.allowsInlineMediaPlayback = true
         config.allowsPictureInPictureMediaPlayback = true
         config.mediaTypesRequiringUserActionForPlayback = []
         config.preferences.isElementFullscreenEnabled = true
         config.applicationNameForUserAgent = NativeSafariUserAgentHelper.mobileSafariApplicationName()
-        config.setURLSchemeHandler(PluginVirtualProtocolHandler.shared, forURLScheme: "prism-ext")
+        if config.urlSchemeHandler(forURLScheme: "prism-ext") == nil {
+            config.setURLSchemeHandler(PluginVirtualProtocolHandler.shared, forURLScheme: "prism-ext")
+        }
 
         let ucc = config.userContentController
         let bridgeHandler = WeakScriptMessageHandler(self)
@@ -1294,19 +1463,8 @@ final class TabManager: NSObject, ObservableObject, WKNavigationDelegate, WKUIDe
         let darkSig = "\(appTheme.rawValue)|\(webDarkModeFollowTheme ? 1 : 0)|\(webDarkModeWhitelistHosts.sorted().joined(separator: ","))"
         let allUserscripts = syncEngine?.userscripts ?? []
         let allPlugins = syncEngine?.sidebarPlugins ?? []
-        let needsPageGmBridge = allUserscripts.contains { item in
-            guard item.enabled,
-                  item.disabledProfileIds?.contains(profile.id) != true,
-                  UserscriptMetaParser.matchesPlatform(item.meta, platform: "ios") else {
-                return false
-            }
-            let isMainNone = item.meta.grants.count == 1 && item.meta.grants[0] == "none"
-            return !isMainNone && (item.meta.injectInto == "page" || (item.meta.injectInto != "content" && item.meta.grants.contains("unsafeWindow")))
-        }
         let scriptSig = [
             shieldEnabled ? "1" : "0",
-            devToolsActive ? "1" : "0",
-            needsPageGmBridge ? "1" : "0",
             personaSig,
             profile.id,
             darkSig,
@@ -1322,14 +1480,12 @@ final class TabManager: NSObject, ObservableObject, WKNavigationDelegate, WKUIDe
             ownerTab.lastScriptSignature = scriptSig
         }
 
-        ucc.removeScriptMessageHandler(forName: "prismGmBridge", contentWorld: .page)
-        if needsPageGmBridge {
-            ucc.add(WeakScriptMessageHandler(self), contentWorld: .page, name: "prismGmBridge")
-        }
+        // Never register a message handler in the page world: it would expose `window.webkit`.
+        // Page-world userscripts reach native through the isolated bridge's event relay.
+        ucc.removeAllScriptMessageHandlers(from: .page)
 
         ucc.removeAllUserScripts()
         ucc.addUserScript(shieldEnabled ? Self.cachedShieldOnScript : Self.cachedShieldOffScript)
-        ucc.addUserScript(devToolsActive ? Self.cachedMainWorldHookOnScript : Self.cachedMainWorldHookOffScript)
         ucc.addUserScript(Self.cachedIsolatedBridgeScript)
         ucc.addUserScript(Self.cachedImeHealerScript)
         if let fpScript {
@@ -2063,8 +2219,15 @@ final class TabManager: NSObject, ObservableObject, WKNavigationDelegate, WKUIDe
         let comps = URLComponents(url: url, resolvingAgainstBaseURL: false)
         if url.host == "open",
            let rawTarget = comps?.queryItems?.first(where: { $0.name == "url" })?.value,
-           let targetUrl = URL(string: rawTarget) {
+           let targetUrl = URL(string: rawTarget),
+           let targetScheme = targetUrl.scheme?.lowercased(),
+           targetScheme == "http" || targetScheme == "https" {
+            // Any app or page can fire this link: never let it open javascript:/file:/data: URLs.
             createTab(url: targetUrl, activate: true)
+            return
+        }
+        if url.host == "share" {
+            handleShareExtensionPayload(comps?.queryItems?.first(where: { $0.name == "d" })?.value)
             return
         }
         if url.host == "plugin" {
@@ -2083,6 +2246,42 @@ final class TabManager: NSObject, ObservableObject, WKNavigationDelegate, WKUIDe
                     userInfo: ["pluginId": targetPlugin]
                 )
             }
+        }
+    }
+
+    /// Payload from the share extension, carried in the URL (base64url JSON) because sideloaded
+    /// builds have no App Group. Opens the shared page (or searches shared text) and also hands
+    /// the items to plugins that listen for shares.
+    private func handleShareExtensionPayload(_ encoded: String?) {
+        guard var b64 = encoded, !b64.isEmpty, b64.count < 200_000 else { return }
+        b64 = b64.replacingOccurrences(of: "-", with: "+").replacingOccurrences(of: "_", with: "/")
+        while b64.count % 4 != 0 { b64 += "=" }
+        guard let data = Data(base64Encoded: b64),
+              let items = try? JSONDecoder().decode([SharedPluginItem].self, from: data),
+              !items.isEmpty else { return }
+        let trimmed = Array(items.prefix(8))
+        NotificationCenter.default.post(
+            name: Notification.Name("PrismPluginShareReceived"),
+            object: nil,
+            userInfo: ["items": trimmed]
+        )
+        var target: URL?
+        for item in trimmed {
+            if let raw = item.url, let u = URL(string: raw), let sc = u.scheme?.lowercased(), sc == "http" || sc == "https" {
+                target = u
+                break
+            }
+            if let text = item.text, let u = extractHTTPURL(from: text) {
+                target = u
+                break
+            }
+        }
+        if target == nil,
+           let text = trimmed.compactMap({ $0.text?.trimmingCharacters(in: .whitespacesAndNewlines) }).first(where: { !$0.isEmpty }) {
+            target = searchEngine.searchURL(for: String(text.prefix(512)))
+        }
+        if let target {
+            createTab(url: target, activate: true)
         }
     }
 
@@ -2120,6 +2319,11 @@ final class TabManager: NSObject, ObservableObject, WKNavigationDelegate, WKUIDe
         preferences.preferredContentMode = (tab?.isDesktopMode == true) ? .desktop : .mobile
         guard let url = navigationAction.request.url else {
             decisionHandler(.allow, preferences)
+            return
+        }
+        // <a download> (including blob: / data: links) → WKDownload instead of navigating.
+        if navigationAction.shouldPerformDownload {
+            decisionHandler(.download, preferences)
             return
         }
         let isMain = navigationAction.targetFrame?.isMainFrame ?? true
@@ -2266,13 +2470,96 @@ final class TabManager: NSObject, ObservableObject, WKNavigationDelegate, WKUIDe
         if policy == .cancel {
             return nil
         }
-        if isNewWin {
-            let sourceTab = tabs.first(where: { $0.webView === webView })
-            createTab(url: url, profileId: sourceTab?.profileId, isPrivate: sourceTab?.isPrivate ?? false, activate: true)
-        } else {
+        guard isNewWin else {
             webView.load(URLRequest(url: url))
+            return nil
         }
-        return nil
+        // Return a real WebView built from WebKit's configuration so `window.opener`,
+        // postMessage back to the opener, POST targets and window.close() all work
+        // (OAuth / payment popups depend on this).
+        let sourceTab = tabs.first(where: { $0.webView === webView })
+        let pid = sourceTab?.profileId ?? resolvedPreferredProfileId()
+        let isPrivate = sourceTab?.isPrivate ?? false
+        captureActiveSnapshot()
+        let hasURL = !(url.absoluteString.isEmpty || url.absoluteString == "about:blank")
+        let tab = BrowserTab(profileId: pid, initialURL: hasURL ? url : nil, isPrivate: isPrivate)
+        tab.isPopup = true
+        tab.isNewTab = false
+        if !hasURL {
+            tab.title = sourceTab?.title ?? tab.title
+        }
+        let popup = ensureWebView(for: tab, popupConfiguration: configuration)
+        if let sourceTab, let idx = tabs.firstIndex(where: { $0.id == sourceTab.id }) {
+            tabs.insert(tab, at: idx + 1)
+        } else {
+            tabs.append(tab)
+        }
+        skipAutoLazyLoadTabId = tab.id
+        activeTabId = tab.id
+        skipAutoLazyLoadTabId = nil
+        applyWebDarkAppearance(to: popup, url: hasURL ? url : nil)
+        scheduleSessionSave()
+        return popup
+    }
+
+    func webViewDidClose(_ webView: WKWebView) {
+        // WebKit only lets script close windows that script opened.
+        guard let tab = tabs.first(where: { $0.webView === webView }), tab.isPopup else { return }
+        closeTab(tab.id)
+    }
+
+    func webView(_ webView: WKWebView, didReceive challenge: URLAuthenticationChallenge, completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
+        let space = challenge.protectionSpace
+        let method = space.authenticationMethod
+        let isHTTPAuth = method == NSURLAuthenticationMethodHTTPBasic
+            || method == NSURLAuthenticationMethodHTTPDigest
+            || method == NSURLAuthenticationMethodNTLM
+        guard isHTTPAuth, !space.isProxy() else {
+            completionHandler(.performDefaultHandling, nil)
+            return
+        }
+        guard challenge.previousFailureCount < 3, let presenter = topMostPresenter() else {
+            completionHandler(.cancelAuthenticationChallenge, nil)
+            return
+        }
+        var didFinish = false
+        let finish: (URLSession.AuthChallengeDisposition, URLCredential?) -> Void = { disposition, cred in
+            guard !didFinish else { return }
+            didFinish = true
+            completionHandler(disposition, cred)
+        }
+        let host = space.port != 0 && space.port != 443 && space.port != 80 ? "\(space.host):\(space.port)" : space.host
+        let realm = (space.realm ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let insecure = (space.protocol ?? "").lowercased() == "http" && method == NSURLAuthenticationMethodHTTPBasic
+        var message = realm.isEmpty ? host : "\(host)\n\(realm)"
+        if insecure {
+            message += "\n" + L10n.t("连接未加密，密码将以明文发送", "This connection is not secure; the password is sent in clear text")
+        }
+        if challenge.previousFailureCount > 0 {
+            message += "\n" + L10n.t("用户名或密码不正确", "Incorrect username or password")
+        }
+        let alert = UIAlertController(title: L10n.t("需要登录", "Sign In Required"), message: message, preferredStyle: .alert)
+        alert.addTextField { field in
+            field.placeholder = L10n.t("用户名", "Username")
+            field.textContentType = .username
+            field.autocapitalizationType = .none
+            field.autocorrectionType = .no
+            field.text = challenge.proposedCredential?.user
+        }
+        alert.addTextField { field in
+            field.placeholder = L10n.t("密码", "Password")
+            field.textContentType = .password
+            field.isSecureTextEntry = true
+        }
+        alert.addAction(UIAlertAction(title: L10n.t("取消", "Cancel"), style: .cancel) { _ in
+            finish(.cancelAuthenticationChallenge, nil)
+        })
+        alert.addAction(UIAlertAction(title: L10n.t("登录", "Sign In"), style: .default) { [weak alert] _ in
+            let user = alert?.textFields?.first?.text ?? ""
+            let pass = alert?.textFields?.last?.text ?? ""
+            finish(.useCredential, URLCredential(user: user, password: pass, persistence: .forSession))
+        })
+        presenter.present(alert, animated: true)
     }
 
     func webView(_ webView: WKWebView, decidePolicyFor navigationResponse: WKNavigationResponse, decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void) {
@@ -2303,9 +2590,11 @@ final class TabManager: NSObject, ObservableObject, WKNavigationDelegate, WKUIDe
         let dlKey = ObjectIdentifier(download)
         let sourceUrl = response.url?.absoluteString ?? ""
         let expectedLen = response.expectedContentLength
-        Task { @MainActor [weak self] in
+        Task { @MainActor [weak self, weak download] in
             guard let self else { return }
             let recId = UUID()
+            let sourceWebView = download?.webView
+            let fromPrivate = self.tabs.first(where: { $0.webView != nil && $0.webView === sourceWebView })?.isPrivate ?? false
             self.downloadMap[dlKey] = recId
             self.downloads.insert(
                 DownloadRecord(
@@ -2316,7 +2605,8 @@ final class TabManager: NSObject, ObservableObject, WKNavigationDelegate, WKUIDe
                     byteCount: expectedLen > 0 ? expectedLen : 0,
                     status: .downloading,
                     errorMessage: nil,
-                    createdAt: Date()
+                    createdAt: Date(),
+                    isPrivate: fromPrivate
                 ),
                 at: 0
             )
@@ -2383,6 +2673,9 @@ final class TabManager: NSObject, ObservableObject, WKNavigationDelegate, WKUIDe
         )
         let shieldCtrlJS = MediaSnifferScripts.controlEventDispatchJS(payloadJSON: "{\"appJumpShield\":\(jumpShieldOn ? "true" : "false")}")
         webView.evaluateJavaScript(shieldCtrlJS, in: nil, in: .page, completionHandler: nil)
+        if devToolsActive {
+            webView.evaluateJavaScript(MediaSnifferScripts.devToolsHookInstallJS, in: nil, in: .page, completionHandler: nil)
+        }
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
@@ -2687,9 +2980,11 @@ final class TabManager: NSObject, ObservableObject, WKNavigationDelegate, WKUIDe
         guard let wv = activeTab?.webView else { return }
         let idData = (try? JSONSerialization.data(withJSONObject: [menuId])) ?? Data("[\"\"]".utf8)
         let idArr = String(data: idData, encoding: .utf8) ?? "[\"\"]"
+        // Isolated-world scripts are called directly; page-world scripts receive a DOM event
+        // dispatched from the isolated world (nothing is evaluated in the page world).
         let js = "window.__prismGmMenuInvoke && window.__prismGmMenuInvoke((\(idArr))[0]);"
+            + "document.dispatchEvent(new CustomEvent(\(Self.jsStringLiteral(MediaSnifferScripts.gmMenuEventName)), { detail: (\(idArr))[0] }));"
         wv.evaluateJavaScript(js, in: nil, in: .defaultClient, completionHandler: nil)
-        wv.evaluateJavaScript(js, in: nil, in: .page, completionHandler: nil)
     }
 
     func enqueueDirectDownload(url: URL, profileId: String, filename: String?, headers: [String: String]?, referer: String?, isPrivate: Bool = false) async -> (ok: Bool, downloadId: String?, error: String?) {
@@ -2702,7 +2997,7 @@ final class TabManager: NSObject, ObservableObject, WKNavigationDelegate, WKUIDe
         }
         let recId = UUID()
         let cleanName = DownloadPaths.sanitizedFilename(filename, fallbackURL: url)
-        downloads.insert(DownloadRecord(id: recId, filename: cleanName, sourceURL: url.absoluteString, localURL: nil, byteCount: 0, status: .downloading, errorMessage: nil, createdAt: Date()), at: 0)
+        downloads.insert(DownloadRecord(id: recId, filename: cleanName, sourceURL: url.absoluteString, localURL: nil, byteCount: 0, status: .downloading, errorMessage: nil, createdAt: Date(), isPrivate: isPrivate), at: 0)
         showToast(L10n.t("开始下载：\(cleanName)", "Downloading: \(cleanName)"))
         do {
             let session = ProfileNetworkSessions.shared.session(for: profileFor(id: profileId), isPrivate: isPrivate)
@@ -2740,6 +3035,10 @@ final class TabManager: NSObject, ObservableObject, WKNavigationDelegate, WKUIDe
         // so a script cannot read or write another identity's storage or network session.
         guard let sourceTab = tabs.first(where: { $0.webView === message.webView }) else { return }
         let profileId = sourceTab.profileId
+        // Every GM message now arrives in the isolated world; requests from page-world scripts
+        // are relayed by the bridge script and flagged so replies go back as a DOM event.
+        guard message.world == .defaultClient else { return }
+        let viaPage = (body["__viaPage"] as? Bool) == true
 
         switch action {
         case "setValue":
@@ -2799,7 +3098,6 @@ final class TabManager: NSObject, ObservableObject, WKNavigationDelegate, WKUIDe
             let referer = body["referer"] as? String
             weak var targetWebView = message.webView
             let isPrivate = sourceTab.isPrivate
-            let replyWorld: WKContentWorld = message.world == .page ? .page : .defaultClient
             let replyFrame = message.frameInfo
             Task { @MainActor in
                 let res = await self.enqueueDirectDownload(url: url, profileId: profileId, filename: fname, headers: headers, referer: referer, isPrivate: isPrivate)
@@ -2810,8 +3108,8 @@ final class TabManager: NSObject, ObservableObject, WKNavigationDelegate, WKUIDe
                       let jsonStr = String(data: jsonData, encoding: .utf8),
                       let reqIdData = try? JSONSerialization.data(withJSONObject: [reqId]),
                       let reqIdArrStr = String(data: reqIdData, encoding: .utf8) else { return }
-                let js = "window.__prismGmXhrCallback && window.__prismGmXhrCallback(\(reqIdArrStr)[0], \(jsonStr));"
-                targetWebView?.evaluateJavaScript(js, in: replyFrame, in: replyWorld, completionHandler: nil)
+                let js = Self.gmReplyJS(reqIdArrStr: reqIdArrStr, payloadJSON: jsonStr, viaPage: viaPage)
+                targetWebView?.evaluateJavaScript(js, in: replyFrame, in: .defaultClient, completionHandler: nil)
             }
         case "xhr":
             guard let reqId = body["reqId"] as? String,
@@ -2835,9 +3133,6 @@ final class TabManager: NSObject, ObservableObject, WKNavigationDelegate, WKUIDe
                 req.httpBody = dataStr.data(using: .utf8)
             }
             let session = ProfileNetworkSessions.shared.session(for: profileFor(id: profileId), isPrivate: sourceTab.isPrivate)
-            // Reply into the world the script runs in; page-world scripts never saw the
-            // callback before because it was only delivered to the isolated world.
-            let replyWorld: WKContentWorld = message.world == .page ? .page : .defaultClient
             let replyFrame = message.frameInfo
 
             Task.detached {
@@ -2876,14 +3171,27 @@ final class TabManager: NSObject, ObservableObject, WKNavigationDelegate, WKUIDe
                       let jsonStr = String(data: jsonData, encoding: .utf8),
                       let reqIdData = try? JSONSerialization.data(withJSONObject: [reqId]),
                       let reqIdArrStr = String(data: reqIdData, encoding: .utf8) else { return }
-                let js = "window.__prismGmXhrCallback && window.__prismGmXhrCallback(\(reqIdArrStr)[0], \(jsonStr));"
+                let js = TabManager.gmReplyJS(reqIdArrStr: reqIdArrStr, payloadJSON: jsonStr, viaPage: viaPage)
                 await MainActor.run {
-                    targetWebView?.evaluateJavaScript(js, in: replyFrame, in: replyWorld, completionHandler: nil)
+                    targetWebView?.evaluateJavaScript(js, in: replyFrame, in: .defaultClient, completionHandler: nil)
                 }
             }
         default:
             break
         }
+    }
+
+    nonisolated static func jsStringLiteral(_ s: String) -> String {
+        (try? JSONSerialization.data(withJSONObject: [s])).flatMap { String(data: $0, encoding: .utf8) }.map { "(\($0))[0]" } ?? "\"\""
+    }
+
+    /// Reply JS for a GM request, always evaluated in the isolated world of the requesting frame.
+    nonisolated static func gmReplyJS(reqIdArrStr: String, payloadJSON: String, viaPage: Bool) -> String {
+        if viaPage {
+            let ev = jsStringLiteral(MediaSnifferScripts.gmResponseEventName)
+            return "document.dispatchEvent(new CustomEvent(\(ev), { detail: JSON.stringify({ reqId: \(reqIdArrStr)[0], payload: \(payloadJSON) }) }));"
+        }
+        return "window.__prismGmXhrCallback && window.__prismGmXhrCallback(\(reqIdArrStr)[0], \(payloadJSON));"
     }
 
     private func trustedOrigin(from message: WKScriptMessage) -> (origin: String, host: String)? {
@@ -2984,65 +3292,96 @@ private enum WebDarkModeScripts {
           window.__prismComputeWebDarkEnabled = computeEnabledNow;
           window.__prismWebDarkEnabled = computeEnabledNow();
 
-          function ensureColorSchemeMeta(on) {
-            const ownMeta = document.querySelector('meta[data-prism-cs="1"]');
-            if (!on) {
-              if (ownMeta) ownMeta.remove();
-              return;
+          // Stealth: no ids, data-* attributes or other named markers in the page DOM.
+          // Dark state lives in this isolated world; the filter is a constructed sheet whose
+          // text is swapped on/off, so nothing on <html> changes and nothing is named "prism".
+          const DARK_CSS = `
+            :root {
+              background-color: #ffffff !important;
+              filter: invert(0.92) hue-rotate(180deg) contrast(0.96) !important;
             }
-            const nativeMeta = document.querySelector('meta[name="color-scheme"]:not([data-prism-cs])');
-            if (!nativeMeta && !ownMeta) {
-              const target = document.head || document.documentElement;
-              if (!target) return;
-              const m = document.createElement('meta');
-              m.setAttribute('name', 'color-scheme');
-              m.setAttribute('content', 'dark light');
-              m.setAttribute('data-prism-cs', '1');
-              target.appendChild(m);
+            :root img, :root video, :root picture, :root canvas, :root iframe {
+              filter: invert(1) hue-rotate(180deg) contrast(1.04) !important;
             }
+            :root:has(:fullscreen), :root:has(:-webkit-full-screen) {
+              filter: none !important;
+            }
+          `;
+          let darkState = null;
+          let darkSheet = null;
+          let darkStyleEl = null;
+          let ownMeta = null;
+
+          function applyDarkText() {
+            const text = darkState === '1' ? DARK_CSS : '';
+            try {
+              if (darkSheet) darkSheet.replaceSync(text);
+              else if (darkStyleEl) darkStyleEl.textContent = text;
+            } catch (_) {}
+          }
+
+          function isStyleAttached() {
+            try {
+              if (darkSheet) return Array.prototype.includes.call(document.adoptedStyleSheets || [], darkSheet);
+              return Boolean(darkStyleEl && darkStyleEl.isConnected);
+            } catch (_) { return false; }
           }
 
           function ensureDarkStyle() {
-            if (document.getElementById('prism-dark-style')) return;
+            if (isStyleAttached()) return;
+            try {
+              if (typeof CSSStyleSheet === 'function' && 'adoptedStyleSheets' in document) {
+                if (!darkSheet) darkSheet = new CSSStyleSheet();
+                document.adoptedStyleSheets = [...document.adoptedStyleSheets, darkSheet];
+                applyDarkText();
+                return;
+              }
+            } catch (_) { darkSheet = null; }
             const target = document.head || document.documentElement;
             if (!target) return;
-            const style = document.createElement('style');
-            style.id = 'prism-dark-style';
-            style.textContent = `
-              html[data-prism-dark="1"] {
-                background-color: #ffffff !important;
-                filter: invert(0.92) hue-rotate(180deg) contrast(0.96) !important;
-              }
-              html[data-prism-dark="1"] img,
-              html[data-prism-dark="1"] video,
-              html[data-prism-dark="1"] picture,
-              html[data-prism-dark="1"] canvas,
-              html[data-prism-dark="1"] iframe {
-                filter: invert(1) hue-rotate(180deg) contrast(1.04) !important;
-              }
-              html[data-prism-dark="1"]:has(:fullscreen),
-              html[data-prism-dark="1"]:has(:-webkit-full-screen) {
-                filter: none !important;
-              }
-            `;
-            target.appendChild(style);
+            if (!darkStyleEl) darkStyleEl = document.createElement('style');
+            target.appendChild(darkStyleEl);
+            applyDarkText();
           }
 
-          function removePrepStyle() {
-            const prep = document.getElementById('prism-dark-prep');
-            if (prep) prep.remove();
+          function setState(next) {
+            darkState = next === '1' || next === '0' ? next : null;
+            if (darkState === '1') ensureDarkStyle();
+            applyDarkText();
+          }
+
+          function ensureColorSchemeMeta(on) {
+            if (!on) {
+              if (ownMeta) ownMeta.remove();
+              ownMeta = null;
+              return;
+            }
+            const metas = document.querySelectorAll('meta[name="color-scheme"]');
+            for (let i = 0; i < metas.length; i += 1) {
+              if (metas[i] !== ownMeta) return;
+            }
+            if (ownMeta && ownMeta.isConnected) return;
+            const target = document.head || document.documentElement;
+            if (!target) return;
+            ownMeta = ownMeta || document.createElement('meta');
+            ownMeta.setAttribute('name', 'color-scheme');
+            ownMeta.setAttribute('content', 'dark light');
+            target.appendChild(ownMeta);
           }
 
           if (window.__prismWebDarkEnabled && document.documentElement) {
             ensureColorSchemeMeta(true);
-            ensureDarkStyle();
             // Lock Pre-Paint dark mode immediately at documentStart BEFORE first body paint (0ms no white flash)
-            document.documentElement.setAttribute('data-prism-dark', '1');
+            setState('1');
           }
 
           window.__prismWebDarkEnsure = {
             ensureColorSchemeMeta,
-            ensureDarkStyle
+            ensureDarkStyle,
+            isStyleAttached,
+            getState: () => darkState,
+            setState,
+            getOwnMeta: () => ownMeta
           };
         })();
         """
@@ -3057,7 +3396,11 @@ private enum WebDarkModeScripts {
 
           const helper = window.__prismWebDarkEnsure || {
             ensureColorSchemeMeta: function() {},
-            ensureDarkStyle: function() {}
+            ensureDarkStyle: function() {},
+            isStyleAttached: function() { return true; },
+            getState: function() { return null; },
+            setState: function() {},
+            getOwnMeta: function() { return null; }
           };
 
           let isApplyingInternal = false;
@@ -3140,12 +3483,12 @@ private enum WebDarkModeScripts {
             if (!root) return false;
 
             isApplyingInternal = true;
-            const prevAttr = root.getAttribute('data-prism-dark');
-            if (prevAttr === '1') {
-              root.removeAttribute('data-prism-dark');
+            const prevState = helper.getState();
+            if (prevState === '1') {
+              helper.setState(null);
             }
-            // Temporarily detach Prism's own injected meta[data-prism-cs="1"] so we never spoof our own colorScheme detection!
-            const ownMeta = document.querySelector('meta[data-prism-cs="1"]');
+            // Temporarily detach our own injected color-scheme meta so we never spoof our own colorScheme detection!
+            const ownMeta = helper.getOwnMeta();
             const ownMetaParent = ownMeta ? ownMeta.parentNode : null;
             const ownMetaNext = ownMeta ? ownMeta.nextSibling : null;
             if (ownMeta && ownMetaParent) {
@@ -3188,16 +3531,16 @@ private enum WebDarkModeScripts {
               // Transparent background while external CSS is still downloading -> keep dark invert locked!
               if (hasPendingStylesheets()) return false;
 
-              const nativeMeta = document.querySelector('meta[name="color-scheme"]:not([data-prism-cs])');
+              const nativeMeta = Array.prototype.find.call(document.querySelectorAll('meta[name="color-scheme"]'), (m) => m !== ownMeta);
               const metaCS = nativeMeta ? (nativeMeta.getAttribute('content') || '').toLowerCase() : '';
               const rootCS = (getComputedStyle(root).colorScheme || '').toLowerCase();
               return metaCS.includes('dark') || rootCS.includes('dark');
             } finally {
-              if (ownMeta && ownMetaParent && !document.querySelector('meta[data-prism-cs="1"]')) {
-                ownMetaParent.insertBefore(ownMeta, ownMetaNext);
+              if (ownMeta && ownMetaParent && !ownMeta.isConnected) {
+                try { ownMetaParent.insertBefore(ownMeta, ownMetaNext && ownMetaNext.parentNode === ownMetaParent ? ownMetaNext : null); } catch (_) {}
               }
-              if (prevAttr === '1' && window.__prismWebDarkEnabled) {
-                root.setAttribute('data-prism-dark', '1');
+              if (prevState === '1' && window.__prismWebDarkEnabled) {
+                helper.setState('1');
               }
               isApplyingInternal = false;
             }
@@ -3207,7 +3550,7 @@ private enum WebDarkModeScripts {
           function sampleAndPostTopColor(forcePost) {
             try {
               const root = document.documentElement;
-              const filterActive = Boolean(root && root.getAttribute('data-prism-dark') === '1');
+              const filterActive = helper.getState() === '1';
               let sampled = null;
 
               const metas = document.querySelectorAll('meta[name="theme-color"]');
@@ -3294,7 +3637,7 @@ private enum WebDarkModeScripts {
             try {
               if (!window.__prismWebDarkEnabled) {
                 helper.ensureColorSchemeMeta(false);
-                root.removeAttribute('data-prism-dark');
+                helper.setState(null);
                 sampleAndPostTopColor(Boolean(forceTopColor));
                 return;
               }
@@ -3310,7 +3653,7 @@ private enum WebDarkModeScripts {
                   cachedNativeDark = isDarkNative;
                 }
               }
-              root.setAttribute('data-prism-dark', isDarkNative ? '0' : '1');
+              helper.setState(isDarkNative ? '0' : '1');
               sampleAndPostTopColor(Boolean(forceTopColor));
             } finally {
               isApplyingInternal = false;
@@ -3394,8 +3737,8 @@ private enum WebDarkModeScripts {
               const root = document.documentElement;
               const urlChanged = location.href !== lastEvaluatedUrl;
               if (window.__prismWebDarkEnabled) {
-                const styleMissing = !document.getElementById('prism-dark-style');
-                const attrMissing = Boolean(root && !root.hasAttribute('data-prism-dark'));
+                const styleMissing = helper.getState() === '1' && !helper.isStyleAttached();
+                const attrMissing = helper.getState() === null;
                 if (styleMissing || attrMissing) {
                   scheduleHealingPass(urlChanged || cachedNativeDark === null);
                   return;
@@ -3404,7 +3747,7 @@ private enum WebDarkModeScripts {
                   // O(1) fast-path: dark style & attribute intact on same URL, skip forced reflow!
                   return;
                 }
-              } else if (!urlChanged && root && !root.hasAttribute('data-prism-dark')) {
+              } else if (!urlChanged && helper.getState() === null) {
                 return;
               }
               scheduleHealingPass(urlChanged || cachedNativeDark === null);
@@ -3421,7 +3764,7 @@ private enum WebDarkModeScripts {
               mo.observe(document.documentElement, {
                 childList: true,
                 attributes: true,
-                attributeFilter: ['class', 'style', 'data-prism-dark']
+                attributeFilter: ['class', 'style']
               });
             }
           }

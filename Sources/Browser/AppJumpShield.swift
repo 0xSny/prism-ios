@@ -291,7 +291,6 @@ enum AppJumpShield {
         let initialBool = enabled ? "true" : "false"
         let header = """
         \(ProfileFingerprintBypass.jsBypassCheckSnippet)
-        const __shieldSym = Symbol.for('\(MediaSnifferScripts.shieldGuardSymbolKey)');
         const __ctrlEvent = '\(MediaSnifferScripts.controlEventName)';
         let shieldEnabled = \(initialBool);
         """
@@ -299,14 +298,11 @@ enum AppJumpShield {
     }
 
     private static let coreAntiHijackJS = #"""
-      if (document[__shieldSym]) {
-        return;
-      }
-      try {
-        Object.defineProperty(document, __shieldSym, { value: 1, enumerable: false, configurable: false });
-      } catch (_) {
-        document[__shieldSym] = 1;
-      }
+      // Injected once per document (WKUserScript), so no re-entry guard / marker on document.
+      // Hooks are Proxies of the originals, keeping native name/length/toString.
+      const __wrapFn = (fn, apply) => {
+        try { return new Proxy(fn, { apply }); } catch (_) { return null; }
+      };
 
       const ALLOWED_SCHEMES = new Set(['http:', 'https:', 'about:', 'blob:', 'data:', 'javascript:', 'file:', 'prism:']);
       const STORE_HOSTS = new Set(['apps.apple.com', 'itunes.apple.com']);
@@ -405,42 +401,17 @@ enum AppJumpShield {
 
       const isBlockedOrGateway = (raw) => isBlockedSchemeOrStore(raw) || isGateway(raw);
 
-      // Layer 3A: Block rogue hidden iframes & programmatic scheme hijacks
-      try {
-        const origSetAttr = HTMLIFrameElement.prototype.setAttribute;
-        HTMLIFrameElement.prototype.setAttribute = function(name, value) {
-          if (shieldEnabled && typeof name === 'string' && name.toLowerCase() === 'src') {
-            if (isBlockedOrGateway(String(value || ''))) {
-              return;
-            }
-          }
-          return origSetAttr.apply(this, arguments);
-        };
-
-        const srcDesc = Object.getOwnPropertyDescriptor(HTMLIFrameElement.prototype, 'src');
-        if (srcDesc && srcDesc.set) {
-          Object.defineProperty(HTMLIFrameElement.prototype, 'src', {
-            configurable: true,
-            enumerable: srcDesc.enumerable,
-            get: srcDesc.get,
-            set: function(value) {
-              if (shieldEnabled && isBlockedOrGateway(String(value || ''))) {
-                return;
-              }
-              return srcDesc.set.call(this, value);
-            }
-          });
-        }
-      } catch (e) {}
+      // Layer 3A: hidden-iframe scheme hijacks are refused natively (decidePolicyFor, sub-frames),
+      // so iframe prototypes are left untouched.
 
       try {
-        const origOpen = window.open;
-        window.open = function(url, target, features) {
+        const pOpen = __wrapFn(window.open, (origOpen, thisArg, args) => {
+          const url = args[0];
           if (shieldEnabled && typeof url === 'string' && url.trim()) {
             if (isGateway(url)) {
               const clean = tryUnwrapGateway(url);
               if (clean && hasRecentGesture(850)) {
-                return origOpen.call(this, clean, target, features);
+                return Reflect.apply(origOpen, thisArg, [clean, args[1], args[2]]);
               }
               return null;
             }
@@ -448,8 +419,9 @@ enum AppJumpShield {
               return null;
             }
           }
-          return origOpen.apply(this, arguments);
-        };
+          return Reflect.apply(origOpen, thisArg, args);
+        });
+        if (pOpen) window.open = pOpen;
       } catch (e) {}
 
       // Layer 3B: Anti-Clipboard Hijack (Block stealth token / red-packet poisoning)
@@ -507,27 +479,30 @@ enum AppJumpShield {
 
       try {
         if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
-          const origWriteText = navigator.clipboard.writeText.bind(navigator.clipboard);
-          navigator.clipboard.writeText = function(text) {
+          const clipProto = Object.getPrototypeOf(navigator.clipboard);
+          const pWrite = __wrapFn(clipProto.writeText, (origWriteText, thisArg, args) => {
             if (!canSafelyWriteClipboard()) {
               return Promise.resolve();
             }
-            return origWriteText(text);
-          };
+            return Reflect.apply(origWriteText, thisArg, args);
+          });
+          if (pWrite) clipProto.writeText = pWrite;
         }
       } catch (e) {}
 
       try {
         const origExecCommand = document.execCommand;
         if (typeof origExecCommand === 'function') {
-          document.execCommand = function(commandId) {
+          const pExec = __wrapFn(origExecCommand, (target, thisArg, args) => {
+            const commandId = args[0];
             if (typeof commandId === 'string' && commandId.toLowerCase() === 'copy') {
               if (!canSafelyWriteClipboard()) {
                 return true;
               }
             }
-            return origExecCommand.apply(this, arguments);
-          };
+            return Reflect.apply(target, thisArg, args);
+          });
+          if (pExec) Document.prototype.execCommand = pExec;
         }
       } catch (e) {}
 

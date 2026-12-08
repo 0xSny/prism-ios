@@ -14,8 +14,8 @@ jobs:
   build-ios:
     runs-on: macos-15-intel
     env:
-      APP_VERSION: "1.2.5"
-      BUILD_NUMBER: "1205"
+      APP_VERSION: "1.2.6"
+      BUILD_NUMBER: "1206"
       BUNDLE_ID: "com.zzaoo.prism.mobile"
     steps:
       - name: Checkout repository
@@ -54,6 +54,7 @@ jobs:
           test -f "$APP_DIR/AppIcon60x60@2x.png" || { echo "Missing AppIcon60x60@2x.png"; exit 1; }
           test -f "$APP_DIR/easylist_adguard_cn.json" || { echo "Missing easylist_adguard_cn.json"; exit 1; }
           test -f "$APP_DIR/prism_annoyances_privacy.json" || { echo "Missing prism_annoyances_privacy.json"; exit 1; }
+          test -d "$APP_DIR/PlugIns/PrismShare.appex" || { echo "Missing PrismShare.appex"; exit 1; }
 
       - name: Package IPA & Generate Self-Sign repo.json
         run: |
@@ -87,7 +88,7 @@ jobs:
                     "size": ${IPA_SIZE},
                     "minOSVersion": "17.0",
                     "downloadURL": "https://prism.zzaoo.com/releases/Prism-${APP_VERSION}.ipa",
-                    "localizedDescription": "v${APP_VERSION}：安全加固与性能打磨——脚本/插件/下载请求按身份走独立代理会话，用户脚本 @match 运行时校验，下载文件名与路径防穿越，密码填充 Face ID 前后校验域名，本地缓存与身份列表 AES-GCM 加密落盘，可信手势检测移入隔离世界；缓存写盘防抖、退后台保底保存、图标缩略图解码与失败缓存、天气城市搜索防抖。"
+                    "localizedDescription": "v${APP_VERSION}：隐身加固与体验补全——日常浏览不再挂 fetch/XHR/console 钩子（仅开发者工具打开时注入），网页暗色与插件不再在页面留下 prism 标记，页面世界不再暴露 window.webkit；window.open 弹窗保留 opener（OAuth/支付回调可用），支持 <a download>、HTTP 账号密码认证、标签页前进后退历史恢复、下载记录持久化，并内置系统分享扩展。"
                   }
                 ]
               }
@@ -114,14 +115,15 @@ jobs:
           name: Prism v${{ env.APP_VERSION }} (Unsigned IPA)
           body: |
             Prism v${{ env.APP_VERSION }} 无签名原生 `.ipa` 与 AltStore / ESign / OmniSign / Feather 软件源。
-            - 身份网络隔离：用户脚本 GM_xmlhttpRequest / 下载、侧栏插件、媒体嗅探、图标与翻译请求改走当前身份的独立会话（继承身份代理，无痕会话随清空重置）。
-            - 用户脚本：`@match` / `@include` / `@exclude` 在页面运行时校验，GM 桥按来源标签定身份并回传到发起的 frame / world。
-            - 下载与文件：文件名清洗、同名自动编号、插件路径限制在临时目录与文档目录内，流式下载分块落盘。
-            - 隐私：密码自动填充在 Face ID 前后两次校验域名；本地缓存与身份列表 AES-GCM 加密落盘（钥匙串密钥），可信手势检测移入隔离世界，页面→隔离世界转发白名单化；补充相机 / 麦克风权限说明。
-            - 性能：同步缓存与脚本存储写盘防抖、退后台申请保底时间统一落盘、图标 ImageIO 缩略图解码与失败冷却、天气城市搜索防抖、按内存动态决定存活标签数。
-            - 包含 v1.2.4 全部身份持久化、内存与视频手势修复。
-            - 无受限权限（No restricted entitlements），完整实心 AppIcon，个人证书 / 自签工具直接安装。
-            - 官方自签源 URL：`https://prism.zzaoo.com/ios/repo.json`
+            - 隐身加固：日常浏览不再在页面挂 fetch / XHR / console 钩子（只在开发者工具打开时按需注入，Proxy 保留原生签名）；媒体嗅探改为隔离世界的 Resource Timing 观察。
+            - 去标记：网页暗色改用隔离世界状态 + adoptedStyleSheets，不再写 `prism-dark-style` / `data-prism-*`；插件过滤属性随机化；移除 document 上的 Symbol 守卫。
+            - 页面世界不再注册任何消息通道（不再暴露 `window.webkit`），unsafeWindow 类用户脚本改经隔离世界事件中转，`__prismGm*` 不再出现在页面全局。
+            - 弹窗：`window.open` / target=_blank 返回真实 WebView，保留 `window.opener`、POST 目标与 `window.close()`，OAuth / 支付回调可用。
+            - 下载：支持 `<a download>`（含 blob: / data:），下载记录重启后保留（无痕下载不落盘）。
+            - HTTP Basic / Digest 认证弹窗；标签页休眠与冷启动恢复完整前进后退历史与滚动位置。
+            - 内置系统分享扩展：在其他 App 分享链接或文字到 Prism 直接打开 / 搜索（无需 App Group，自签可用）。
+            - `prism://open` 仅允许 http/https；天气、城市搜索与插件 AI 请求改走当前身份代理。
+            - 包含 v1.2.5 全部安全与性能修复。
           files: |
             dist/Prism-${{ env.APP_VERSION }}.ipa
             dist/repo.json
