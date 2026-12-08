@@ -14,8 +14,8 @@ jobs:
   build-ios:
     runs-on: macos-15-intel
     env:
-      APP_VERSION: "1.2.4"
-      BUILD_NUMBER: "1204"
+      APP_VERSION: "1.2.5"
+      BUILD_NUMBER: "1205"
       BUNDLE_ID: "com.zzaoo.prism.mobile"
     steps:
       - name: Checkout repository
@@ -87,7 +87,7 @@ jobs:
                     "size": ${IPA_SIZE},
                     "minOSVersion": "17.0",
                     "downloadURL": "https://prism.zzaoo.com/releases/Prism-${APP_VERSION}.ipa",
-                    "localizedDescription": "v${APP_VERSION}：彻底修复身份切换记忆与持久化问题（独立同步落盘 profiles-local.json、移除切标签/冷启动反向覆盖、会话同步原子写盘与生命周期保存、无痕退后台保底逻辑、新建身份自动激活），并修复视频倍速/拖拽手势隔离世界调用。"
+                    "localizedDescription": "v${APP_VERSION}：安全加固与性能打磨——脚本/插件/下载请求按身份走独立代理会话，用户脚本 @match 运行时校验，下载文件名与路径防穿越，密码填充 Face ID 前后校验域名，本地缓存与身份列表 AES-GCM 加密落盘，可信手势检测移入隔离世界；缓存写盘防抖、退后台保底保存、图标缩略图解码与失败缓存、天气城市搜索防抖。"
                   }
                 ]
               }
@@ -114,10 +114,12 @@ jobs:
           name: Prism v${{ env.APP_VERSION }} (Unsigned IPA)
           body: |
             Prism v${{ env.APP_VERSION }} 无签名原生 `.ipa` 与 AltStore / ESign / OmniSign / Feather 软件源。
-            - 身份记忆修复：本地身份列表独立同步落盘至 `profiles-local.json`，避免与大型同步缓存相互影响。
-            - 会话与切换修复：移除切标签/冷启动时反向覆盖记忆身份，改为同步原子写盘并在 `sceneWillResignActive` / `applicationWillTerminate` 补全保存；新建标签继承当前记住的身份，新建身份保存后自动激活。
-            - 无痕与手势修复：无痕标签退后台优先切回同身份普通标签，不再固定跳回第一个标签；修复视频 2.0x 长按倍速与横向拖拽快进在 `.defaultClient` 隔离世界的调用。
-            - 包含 v1.2.3 全部稳健与隐身加固：本机独立 Profile、Omnibox 高斯模糊与同站点去重、收口主世界 `__prism*`、DevTools 控制台修复。
+            - 身份网络隔离：用户脚本 GM_xmlhttpRequest / 下载、侧栏插件、媒体嗅探、图标与翻译请求改走当前身份的独立会话（继承身份代理，无痕会话随清空重置）。
+            - 用户脚本：`@match` / `@include` / `@exclude` 在页面运行时校验，GM 桥按来源标签定身份并回传到发起的 frame / world。
+            - 下载与文件：文件名清洗、同名自动编号、插件路径限制在临时目录与文档目录内，流式下载分块落盘。
+            - 隐私：密码自动填充在 Face ID 前后两次校验域名；本地缓存与身份列表 AES-GCM 加密落盘（钥匙串密钥），可信手势检测移入隔离世界，页面→隔离世界转发白名单化；补充相机 / 麦克风权限说明。
+            - 性能：同步缓存与脚本存储写盘防抖、退后台申请保底时间统一落盘、图标 ImageIO 缩略图解码与失败冷却、天气城市搜索防抖、按内存动态决定存活标签数。
+            - 包含 v1.2.4 全部身份持久化、内存与视频手势修复。
             - 无受限权限（No restricted entitlements），完整实心 AppIcon，个人证书 / 自签工具直接安装。
             - 官方自签源 URL：`https://prism.zzaoo.com/ios/repo.json`
           files: |
