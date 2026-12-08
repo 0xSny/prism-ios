@@ -140,6 +140,80 @@ enum UserscriptMetaParser {
         return platforms.contains(platform)
     }
 
+    /// Compiles @match / @include / @exclude into a guard that runs against the live frame URL.
+    /// Scripts are registered once per WebView, so matching must happen in the page on every
+    /// navigation (and per iframe) instead of against the URL seen when the WebView was built.
+    static func jsURLGuard(_ meta: UserscriptMeta) -> String {
+        let inc = (meta.matches + meta.includes).compactMap(jsRegexSpec)
+        let exc = meta.excludes.compactMap(jsRegexSpec)
+        let encode: ([[String]]) -> String = { specs in
+            (try? JSONSerialization.data(withJSONObject: specs)).flatMap { String(data: $0, encoding: .utf8) } ?? "[]"
+        }
+        return """
+        if (!(() => {
+          try {
+            const __h = String(location.href);
+            if (!/^https?:/i.test(__h)) return false;
+            const __mk = (list) => list.map((p) => { try { return new RegExp(p[0], p[1]); } catch (_) { return null; } }).filter(Boolean);
+            if (__mk(\(encode(exc))).some((r) => r.test(__h))) return false;
+            return __mk(\(encode(inc))).some((r) => r.test(__h));
+          } catch (_) { return false; }
+        })()) return;
+        """
+    }
+
+    /// Translates one userscript URL pattern into a JS RegExp `[source, flags]` pair.
+    private static func jsRegexSpec(_ rawPattern: String) -> [String]? {
+        let trimmed = rawPattern.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if trimmed == "*" || trimmed == "<all_urls>" || trimmed == "*://*/*" {
+            return ["^https?://", ""]
+        }
+        if trimmed.hasPrefix("/"), let lastSlash = trimmed.lastIndex(of: "/"), lastSlash > trimmed.startIndex {
+            let body = String(trimmed[trimmed.index(after: trimmed.startIndex)..<lastSlash])
+            let flags = String(trimmed[trimmed.index(after: lastSlash)...].filter { "ims".contains($0) })
+            return [body, flags]
+        }
+        if let schemeSplit = trimmed.range(of: "://") {
+            let schemePat = String(trimmed[..<schemeSplit.lowerBound]).lowercased()
+            let rest = String(trimmed[schemeSplit.upperBound...])
+            let slashIdx = rest.firstIndex(of: "/") ?? rest.endIndex
+            let hostPat = String(rest[..<slashIdx]).lowercased()
+                .replacingOccurrences(of: #":\d+$"#, with: "", options: .regularExpression)
+            let pathPat = slashIdx < rest.endIndex ? String(rest[slashIdx...]) : "/*"
+            let schemeRe = schemePat == "*" ? "https?" : jsEscape(schemePat)
+            let hostRe: String
+            if hostPat == "*" {
+                hostRe = "[^/?#]*"
+            } else if hostPat.hasPrefix("*.") {
+                hostRe = "(?:[^/?#:@]+\\.)?" + jsEscape(String(hostPat.dropFirst(2)))
+            } else if hostPat.contains("*") {
+                hostRe = jsWildcard(hostPat, any: "[^/?#]*")
+            } else {
+                hostRe = jsEscape(hostPat)
+            }
+            return ["^\(schemeRe)://\(hostRe)(?::\\d+)?\(jsWildcard(pathPat, any: ".*"))(?:#.*)?$", ""]
+        }
+        return ["^\(jsWildcard(trimmed, any: ".*"))$", "i"]
+    }
+
+    private static func jsEscape(_ s: String) -> String {
+        var out = ""
+        out.reserveCapacity(s.count)
+        for ch in s {
+            if "\\^$.|?*+()[]{}".contains(ch) { out.append("\\") }
+            out.append(ch)
+        }
+        return out
+    }
+
+    private static func jsWildcard(_ pattern: String, any: String) -> String {
+        pattern
+            .split(separator: "*", omittingEmptySubsequences: false)
+            .map { jsEscape(String($0)) }
+            .joined(separator: any)
+    }
+
     static func matchesURL(_ meta: UserscriptMeta, urlString: String) -> Bool {
         guard let parsed = URL(string: urlString),
               let scheme = parsed.scheme?.lowercased(),
@@ -233,6 +307,8 @@ final class UserscriptStorageStore {
     private let fileURL: URL
     private var data: [String: [String: [String: AnyCodableValue]]] = [:]
     private let lock = NSLock()
+    private let ioQueue = DispatchQueue(label: "prism.userscript.storage", qos: .utility)
+    private var persistScheduled = false
 
     private init() {
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
@@ -260,17 +336,15 @@ final class UserscriptStorageStore {
         } else {
             data[profileId]?[scriptId]?.removeValue(forKey: key)
         }
-        let snapshot = data
         lock.unlock()
-        persist(snapshot)
+        schedulePersist()
     }
 
     func deleteValue(profileId: String, scriptId: String, key: String) {
         lock.lock()
         data[profileId]?[scriptId]?.removeValue(forKey: key)
-        let snapshot = data
         lock.unlock()
-        persist(snapshot)
+        schedulePersist()
     }
 
     func clearScript(_ scriptId: String) {
@@ -278,12 +352,37 @@ final class UserscriptStorageStore {
         for pid in data.keys {
             data[pid]?.removeValue(forKey: scriptId)
         }
-        let snapshot = data
         lock.unlock()
-        persist(snapshot)
+        schedulePersist()
     }
 
-    private func persist(_ snapshot: [String: [String: [String: AnyCodableValue]]]) {
+    /// Coalesces bursts of GM_setValue into one background write instead of rewriting the
+    /// whole store on the main thread for every call.
+    private func schedulePersist() {
+        lock.lock()
+        let alreadyScheduled = persistScheduled
+        persistScheduled = true
+        lock.unlock()
+        guard !alreadyScheduled else { return }
+        ioQueue.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+            self?.writeSnapshot()
+        }
+    }
+
+    /// Writes any pending changes synchronously (call when the app goes to the background).
+    func flushPending() {
+        ioQueue.sync { writeSnapshot() }
+    }
+
+    private func writeSnapshot() {
+        lock.lock()
+        guard persistScheduled else {
+            lock.unlock()
+            return
+        }
+        persistScheduled = false
+        let snapshot = data
+        lock.unlock()
         if let encoded = try? JSONEncoder().encode(snapshot) {
             try? encoded.write(to: fileURL, options: .atomic)
         }
@@ -361,6 +460,14 @@ final class UserscriptAssetCache {
     static let shared = UserscriptAssetCache()
     private let cacheDir: URL
     private let lock = NSLock()
+    /// In-memory mirror of the disk cache: script rebuilds happen on the main thread and
+    /// previously re-read every @require / @resource file from disk each time.
+    private let memory: NSCache<NSString, NSString> = {
+        let cache = NSCache<NSString, NSString>()
+        cache.totalCostLimit = 32 * 1024 * 1024
+        return cache
+    }()
+    private var inFlight = Set<String>()
 
     private init() {
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
@@ -374,44 +481,69 @@ final class UserscriptAssetCache {
         return digest.map { String(format: "%02x", $0) }.joined()
     }
 
+    private func readCached(_ url: String, ext: String) -> String? {
+        let memKey = "\(ext)|\(url)" as NSString
+        if let hit = memory.object(forKey: memKey) {
+            return hit as String
+        }
+        let file = cacheDir.appendingPathComponent("\(hashKey(url)).\(ext)")
+        guard let text = try? String(contentsOf: file, encoding: .utf8) else { return nil }
+        memory.setObject(text as NSString, forKey: memKey, cost: text.utf16.count * 2)
+        return text
+    }
+
+    private func writeCached(_ text: String, url: String, ext: String) {
+        let file = cacheDir.appendingPathComponent("\(hashKey(url)).\(ext)")
+        try? text.write(to: file, atomically: true, encoding: .utf8)
+        memory.setObject(text as NSString, forKey: "\(ext)|\(url)" as NSString, cost: text.utf16.count * 2)
+    }
+
     func cachedText(for url: String) -> String? {
-        let file = cacheDir.appendingPathComponent("\(hashKey(url)).txt")
-        return try? String(contentsOf: file, encoding: .utf8)
+        readCached(url, ext: "txt")
     }
 
     func cachedDataUrl(for url: String) -> String? {
-        let file = cacheDir.appendingPathComponent("\(hashKey(url)).dataurl")
-        return try? String(contentsOf: file, encoding: .utf8)
+        readCached(url, ext: "dataurl")
+    }
+
+    private func beginFetch(_ url: String) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return inFlight.insert(url).inserted
+    }
+
+    private func endFetch(_ url: String) {
+        lock.lock()
+        inFlight.remove(url)
+        lock.unlock()
     }
 
     func prefetchAssets(for scripts: [UserscriptItem]) {
         for item in scripts where item.enabled {
             for reqUrl in item.meta.requires.prefix(10) where reqUrl.hasPrefix("http") {
                 if cachedText(for: reqUrl) != nil { continue }
-                guard let url = URL(string: reqUrl) else { continue }
+                guard let url = URL(string: reqUrl), beginFetch(reqUrl) else { continue }
                 Task.detached {
-                    guard let (data, _) = try? await URLSession.shared.data(from: url),
+                    defer { self.endFetch(reqUrl) }
+                    guard let (data, _) = try? await ProfileNetworkSessions.shared.activeSession.data(from: url),
                           data.count <= 1_500_000,
                           let text = String(data: data, encoding: .utf8) else { return }
-                    let file = self.cacheDir.appendingPathComponent("\(self.hashKey(reqUrl)).txt")
-                    try? text.write(to: file, atomically: true, encoding: .utf8)
+                    self.writeCached(text, url: reqUrl, ext: "txt")
                 }
             }
             for (_, resUrl) in item.meta.resources.prefix(10) where resUrl.hasPrefix("http") {
                 if cachedDataUrl(for: resUrl) != nil { continue }
-                guard let url = URL(string: resUrl) else { continue }
+                guard let url = URL(string: resUrl), beginFetch(resUrl) else { continue }
                 Task.detached {
-                    guard let (data, resp) = try? await URLSession.shared.data(from: url),
+                    defer { self.endFetch(resUrl) }
+                    guard let (data, resp) = try? await ProfileNetworkSessions.shared.activeSession.data(from: url),
                           data.count <= 1_500_000 else { return }
                     let mime = resp.mimeType ?? "application/octet-stream"
                     if let text = String(data: data, encoding: .utf8),
                        (mime.hasPrefix("text/") || mime.contains("json") || mime.contains("javascript") || mime.contains("svg")) {
-                        let tFile = self.cacheDir.appendingPathComponent("\(self.hashKey(resUrl)).txt")
-                        try? text.write(to: tFile, atomically: true, encoding: .utf8)
+                        self.writeCached(text, url: resUrl, ext: "txt")
                     }
-                    let dataUrl = "data:\(mime);base64,\(data.base64EncodedString())"
-                    let dFile = self.cacheDir.appendingPathComponent("\(self.hashKey(resUrl)).dataurl")
-                    try? dataUrl.write(to: dFile, atomically: true, encoding: .utf8)
+                    self.writeCached("data:\(mime);base64,\(data.base64EncodedString())", url: resUrl, ext: "dataurl")
                 }
             }
         }
@@ -420,7 +552,9 @@ final class UserscriptAssetCache {
 
 final class UserscriptRuntime {
     static let shared = UserscriptRuntime()
-    private var validBridgeTokens: [String: String] = [:] // token -> scriptId
+    // One token per script for the app's lifetime. Rebuilding scripts used to mint a fresh
+    // token every time and never drop the old ones, so the table grew without bound.
+    private var tokenByScriptId: [String: String] = [:]
     private let tokenLock = NSLock()
     private init() {}
 
@@ -428,26 +562,28 @@ final class UserscriptRuntime {
         guard let token, !token.isEmpty else { return false }
         tokenLock.lock()
         defer { tokenLock.unlock() }
-        return validBridgeTokens[token] == scriptId
+        return tokenByScriptId[scriptId] == token
     }
 
     private func issueToken(for scriptId: String) -> String {
-        let tok = UUID().uuidString.replacingOccurrences(of: "-", with: "")
         tokenLock.lock()
-        validBridgeTokens[tok] = scriptId
-        tokenLock.unlock()
+        defer { tokenLock.unlock() }
+        if let existing = tokenByScriptId[scriptId] {
+            return existing
+        }
+        let tok = UUID().uuidString.replacingOccurrences(of: "-", with: "")
+        tokenByScriptId[scriptId] = tok
         return tok
     }
 
+    /// Builds every enabled script for this profile. URL matching is done by each script's
+    /// in-page guard (see `UserscriptMetaParser.jsURLGuard`), so the result does not depend
+    /// on the page the WebView happens to be showing.
     func buildWKUserScripts(
         scripts: [UserscriptItem],
-        profileId: String,
-        urlString: String
+        profileId: String
     ) -> [WKUserScript] {
         guard !scripts.isEmpty else { return [] }
-        if !urlString.isEmpty && ProfileFingerprintBypass.isBypassURL(URL(string: urlString)) {
-            return []
-        }
         UserscriptAssetCache.shared.prefetchAssets(for: scripts)
         var result: [WKUserScript] = []
 
@@ -455,9 +591,7 @@ final class UserscriptRuntime {
             guard item.enabled else { continue }
             if item.disabledProfileIds?.contains(profileId) == true { continue }
             guard UserscriptMetaParser.matchesPlatform(item.meta, platform: "ios") else { continue }
-            if !urlString.isEmpty && !UserscriptMetaParser.matchesURL(item.meta, urlString: urlString) {
-                continue
-            }
+            guard !(item.meta.matches.isEmpty && item.meta.includes.isEmpty) else { continue }
 
             let isMainNone = item.meta.grants.count == 1 && item.meta.grants[0] == "none"
             let isPageBridged = !isMainNone && (item.meta.injectInto == "page" || (item.meta.injectInto != "content" && item.meta.grants.contains("unsafeWindow")))
@@ -501,12 +635,14 @@ final class UserscriptRuntime {
         ]
         let infoData = (try? JSONSerialization.data(withJSONObject: infoDict)) ?? Data("{}".utf8)
         let infoJson = String(data: infoData, encoding: .utf8) ?? "{}"
+        let urlGuard = UserscriptMetaParser.jsURLGuard(item.meta)
 
         if isMainWorld {
             return """
             (function() {
               'use strict';
               \(ProfileFingerprintBypass.jsBypassCheckSnippet)
+              \(urlGuard)
               const GM_info = \(infoJson);
               const unsafeWindow = window;
               const GM_addStyle = function(css) {
@@ -569,7 +705,8 @@ final class UserscriptRuntime {
         (function() {
           'use strict';
           \(ProfileFingerprintBypass.jsBypassCheckSnippet)
-          const __scriptId = \(scriptIdJson)[0];
+          \(urlGuard)
+          const __scriptId =\(scriptIdJson)[0];
           const __scriptName = \(scriptNameJson)[0];
           const __profileId = \(profileIdJson)[0];
           const __bridgeToken = \(tokenJson)[0];

@@ -354,14 +354,18 @@ private struct WeatherCityPickerSheet: View {
 
     private func searchCities(_ q: String) async {
         let clean = q.trimmingCharacters(in: .whitespacesAndNewlines)
+        // Debounce keystrokes, and drop responses for a query the user has already changed.
+        try? await Task.sleep(nanoseconds: 250_000_000)
+        guard clean == searchQuery.trimmingCharacters(in: .whitespacesAndNewlines) else { return }
         guard clean.count >= 2,
-              let encoded = clean.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
+              case let encoded = clean.urlQueryValueEncoded,
               let url = URL(string: "https://geocoding-api.open-meteo.com/v1/search?name=\(encoded)&count=6&language=\(L10n.isEnglish ? "en" : "zh")") else {
             return
         }
         if let (data, _) = try? await URLSession.shared.data(from: url),
            let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-           let arr = root["results"] as? [[String: Any]] {
+           let arr = root["results"] as? [[String: Any]],
+           clean == searchQuery.trimmingCharacters(in: .whitespacesAndNewlines) {
             results = arr.compactMap { row in
                 guard let name = row["name"] as? String,
                       let lat = row["latitude"] as? Double,

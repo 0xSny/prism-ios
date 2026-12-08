@@ -293,7 +293,6 @@ enum AppJumpShield {
         \(ProfileFingerprintBypass.jsBypassCheckSnippet)
         const __shieldSym = Symbol.for('\(MediaSnifferScripts.shieldGuardSymbolKey)');
         const __ctrlEvent = '\(MediaSnifferScripts.controlEventName)';
-        const __msgEvent = '\(MediaSnifferScripts.messageEventName)';
         let shieldEnabled = \(initialBool);
         """
         return "(function() {\n" + header + "\n" + coreAntiHijackJS
@@ -326,20 +325,11 @@ enum AppJumpShield {
 
       let lastGestureAt = 0;
       let lastGestureTarget = null;
-      let lastNativeGestureNotifyAt = 0;
 
+      // Native gesture tracking lives in the isolated bridge; this only feeds the in-page checks.
       const recordGesture = (target) => {
-        const now = Date.now();
-        lastGestureAt = now;
+        lastGestureAt = Date.now();
         if (target) lastGestureTarget = target;
-        if (now - lastNativeGestureNotifyAt >= 100) {
-          lastNativeGestureNotifyAt = now;
-          try {
-            document.dispatchEvent(new CustomEvent(__msgEvent, {
-              detail: JSON.stringify({ type: 'userGesture', payload: {} })
-            }));
-          } catch (e) {}
-        }
       };
 
       const hasRecentGesture = (windowMs) => (Date.now() - lastGestureAt) <= (windowMs || 850);

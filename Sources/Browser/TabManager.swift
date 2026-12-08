@@ -144,8 +144,14 @@ final class TabManager: NSObject, ObservableObject, WKNavigationDelegate, WKUIDe
     }
     @Published var activeTabId: UUID? {
         didSet {
+            refreshActiveNetworkSession()
             guard !isRestoringSession else { return }
             if let nextId = activeTabId, nextId != oldValue {
+                // Userscript menu commands belong to the tab that registered them.
+                let nextCommands = menuCommandsByTabId[nextId.uuidString] ?? []
+                if nextCommands != activeTabMenuCommands {
+                    activeTabMenuCommands = nextCommands
+                }
                 let targetTab = tabs.first(where: { $0.id == nextId })
                 targetTab?.lastActiveAt = Date().timeIntervalSince1970
                 if nextId != skipAutoLazyLoadTabId {
@@ -327,6 +333,8 @@ final class TabManager: NSObject, ObservableObject, WKNavigationDelegate, WKUIDe
     private var skipAutoLazyLoadTabId: UUID?
     private var sessionSaveTask: Task<Void, Never>?
     private var blockedAppBannerDismissTask: Task<Void, Never>?
+    private var userscriptStorageRefreshTask: Task<Void, Never>?
+    private var pendingStorageRefreshProfiles = Set<String>()
     private var systemIsDark: Bool = UITraitCollection.current.userInterfaceStyle == .dark
     private var devToolsActive: Bool = false
     private var downloadMap: [ObjectIdentifier: UUID] = [:]
@@ -436,7 +444,16 @@ final class TabManager: NSObject, ObservableObject, WKNavigationDelegate, WKUIDe
         }
     }
 
-    private func enforceBackgroundTabMemoryLimit(maxLiveTabs: Int = 6) {
+    /// Live WebView budget scaled to device RAM: six live pages on a 3 GB phone is enough to
+    /// get background tabs (and sometimes the app) killed by the system.
+    private static let liveTabBudget: Int = {
+        let gb = Double(ProcessInfo.processInfo.physicalMemory) / 1_073_741_824
+        if gb < 3.5 { return 3 }
+        if gb < 5.5 { return 4 }
+        return 6
+    }()
+
+    private func enforceBackgroundTabMemoryLimit(maxLiveTabs: Int = TabManager.liveTabBudget) {
         let liveTabs = tabs.filter { $0.webView != nil }
         guard liveTabs.count > maxLiveTabs else { return }
         let candidates = liveTabs
@@ -551,6 +568,16 @@ final class TabManager: NSObject, ObservableObject, WKNavigationDelegate, WKUIDe
             ?? profiles.first(where: { $0.id == selectedProfileId })
             ?? profiles.first
             ?? .defaultProfile
+    }
+
+    func profileFor(id: String) -> BrowserProfile {
+        let profiles = syncEngine?.profiles ?? [.defaultProfile]
+        return profiles.first(where: { $0.id == id }) ?? .defaultProfile
+    }
+
+    /// Keeps app-level requests (translation, suggestions, favicons) on the active identity's proxy.
+    private func refreshActiveNetworkSession() {
+        ProfileNetworkSessions.shared.setActive(activeProfile, isPrivate: activeTab?.isPrivate ?? false)
     }
 
     // MARK: - Session Persistence & Lazy Tab Loading
@@ -735,6 +762,7 @@ final class TabManager: NSObject, ObservableObject, WKNavigationDelegate, WKUIDe
         recordClosedTabIfEligible(tabs[idx])
         tabs[idx].teardown()
         tabs.remove(at: idx)
+        menuCommandsByTabId.removeValue(forKey: id.uuidString)
         if wasPrivate && !tabs.contains(where: { $0.isPrivate }) {
             Task { await ProfileDataStoreRegistry.shared.resetPrivateDataStore() }
         }
@@ -756,12 +784,18 @@ final class TabManager: NSObject, ObservableObject, WKNavigationDelegate, WKUIDe
         scheduleSessionSave()
     }
 
+    private func pruneMenuCommandsForClosedTabs() {
+        let liveIds = Set(tabs.map { $0.id.uuidString })
+        menuCommandsByTabId = menuCommandsByTabId.filter { liveIds.contains($0.key) }
+    }
+
     func closeAllPrivateTabs() {
         let fallbackProfileId = resolvedPreferredProfileId()
         for tab in tabs where tab.isPrivate {
             tab.teardown()
         }
         tabs.removeAll { $0.isPrivate }
+        pruneMenuCommandsForClosedTabs()
         Task { await ProfileDataStoreRegistry.shared.resetPrivateDataStore() }
         if tabs.isEmpty {
             createTab(url: nil, profileId: fallbackProfileId, isPrivate: false, activate: true)
@@ -781,6 +815,7 @@ final class TabManager: NSObject, ObservableObject, WKNavigationDelegate, WKUIDe
             tab.teardown()
         }
         tabs.removeAll { $0.id != keepId }
+        pruneMenuCommandsForClosedTabs()
         if hadPrivate && !tabs.contains(where: { $0.isPrivate }) {
             Task { await ProfileDataStoreRegistry.shared.resetPrivateDataStore() }
         }
@@ -800,6 +835,7 @@ final class TabManager: NSObject, ObservableObject, WKNavigationDelegate, WKUIDe
             tab.teardown()
         }
         tabs.removeAll()
+        pruneMenuCommandsForClosedTabs()
         if hadPrivate {
             Task { await ProfileDataStoreRegistry.shared.resetPrivateDataStore() }
         }
@@ -879,16 +915,34 @@ final class TabManager: NSObject, ObservableObject, WKNavigationDelegate, WKUIDe
         }
     }
 
-    func reapplyUserscriptsToAllTabs() {
+    func reapplyUserscriptsToAllTabs(onlyProfileId: String? = nil) {
         let profiles = syncEngine?.profiles ?? [.defaultProfile]
         for tab in tabs {
             guard let webView = tab.webView else { continue }
+            if let onlyProfileId, tab.profileId != onlyProfileId { continue }
             let profile = profiles.first(where: { $0.id == tab.profileId }) ?? .defaultProfile
             configureUserScripts(
                 on: webView.configuration.userContentController,
                 profile: profile,
-                initialURL: URL(string: tab.urlString)
+                initialURL: webView.url ?? URL(string: tab.urlString),
+                tab: tab
             )
+        }
+    }
+
+    /// GM storage is baked into each script when it is registered. After GM_setValue, rebuild
+    /// the profile's scripts (debounced) so the next page load sees the new values.
+    private func scheduleUserscriptStorageRefresh(profileId: String) {
+        pendingStorageRefreshProfiles.insert(profileId)
+        userscriptStorageRefreshTask?.cancel()
+        userscriptStorageRefreshTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 1_000_000_000)
+            guard !Task.isCancelled, let self else { return }
+            let targets = self.pendingStorageRefreshProfiles
+            self.pendingStorageRefreshProfiles.removeAll()
+            for pid in targets {
+                self.reapplyUserscriptsToAllTabs(onlyProfileId: pid)
+            }
         }
     }
 
@@ -980,6 +1034,7 @@ final class TabManager: NSObject, ObservableObject, WKNavigationDelegate, WKUIDe
         if reassignedAny {
             scheduleSessionSave()
         }
+        refreshActiveNetworkSession()
         objectWillChange.send()
     }
 
@@ -1297,8 +1352,7 @@ final class TabManager: NSObject, ObservableObject, WKNavigationDelegate, WKUIDe
         if !allUserscripts.isEmpty {
             let userscripts = UserscriptRuntime.shared.buildWKUserScripts(
                 scripts: allUserscripts,
-                profileId: profile.id,
-                urlString: initialURL?.absoluteString ?? ""
+                profileId: profile.id
             )
             for us in userscripts {
                 ucc.addUserScript(us)
@@ -1526,6 +1580,7 @@ final class TabManager: NSObject, ObservableObject, WKNavigationDelegate, WKUIDe
             objectWillChange.send()
             saveSessionImmediately()
         }
+        refreshActiveNetworkSession()
         ensureAutoGeoAlignedIfNeeded(for: targetProfile, force: false)
         showToast(L10n.t("已切换至「\(targetProfile.name)」", "Switched to \"\(targetProfile.name)\""))
     }
@@ -1857,18 +1912,44 @@ final class TabManager: NSObject, ObservableObject, WKNavigationDelegate, WKUIDe
         }
     }
 
+    /// Whether a saved credential belongs to the page host (same host, or one is a subdomain of the other).
+    nonisolated static func credentialHostMatches(storedOrigin: String, pageHost: String) -> Bool {
+        let page = pageHost.lowercased()
+        let stored = (URL(string: storedOrigin)?.host ?? storedOrigin).lowercased()
+        guard !page.isEmpty, !stored.isEmpty else { return false }
+        return stored == page || page.hasSuffix(".\(stored)") || stored.hasSuffix(".\(page)")
+    }
+
     func autofillWithFaceID(entry: PasswordEntry) {
+        guard let tab = activeTab, let webView = tab.webView,
+              let pageHost = normalizedHTTPHost(from: webView.url),
+              Self.credentialHostMatches(storedOrigin: entry.origin, pageHost: pageHost) else {
+            // The page moved to another site after the bar appeared; never fill there.
+            activeTab?.showAutofillBar = false
+            activeTab?.matchedPasswords = []
+            return
+        }
+        let tabId = tab.id
         let context = LAContext()
         var err: NSError?
         let reason = L10n.t("验证面容 ID 以自动填充账号密码", "Authenticate to autofill credentials")
-        if context.canEvaluatePolicy(.deviceOwnerAuthentication, error: &err) {
-            context.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: reason) { [weak self] ok, _ in
-                guard ok else { return }
-                Task { @MainActor in
-                    guard let webView = self?.activeTab?.webView else { return }
-                    webView.evaluateJavaScript(MediaSnifferScripts.autofillJS(username: entry.username, password: entry.password), in: nil, in: .defaultClient, completionHandler: nil)
-                    self?.activeTab?.showAutofillBar = false
+        guard context.canEvaluatePolicy(.deviceOwnerAuthentication, error: &err) else {
+            showToast(L10n.t("请先在系统设置中开启锁屏密码后再使用自动填充", "Set a device passcode to use autofill"))
+            return
+        }
+        context.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: reason) { [weak self] ok, _ in
+            guard ok else { return }
+            Task { @MainActor in
+                guard let self,
+                      self.activeTabId == tabId,
+                      let tab = self.tabs.first(where: { $0.id == tabId }),
+                      let webView = tab.webView,
+                      let hostNow = self.normalizedHTTPHost(from: webView.url),
+                      Self.credentialHostMatches(storedOrigin: entry.origin, pageHost: hostNow) else {
+                    return
                 }
+                webView.evaluateJavaScript(MediaSnifferScripts.autofillJS(username: entry.username, password: entry.password), in: nil, in: .defaultClient, completionHandler: nil)
+                tab.showAutofillBar = false
             }
         }
     }
@@ -1939,7 +2020,7 @@ final class TabManager: NSObject, ObservableObject, WKNavigationDelegate, WKUIDe
         UIPasteboard.general.detectPatterns(for: [.probableWebURL]) { [weak self] result in
             let isWebURL = (try? result.get().contains(.probableWebURL)) ?? false
             Task { @MainActor [weak self] in
-                self?.hasClipboardWebURL = isWebURL
+                if self?.hasClipboardWebURL != isWebURL { self?.hasClipboardWebURL = isWebURL }
             }
         }
     }
@@ -1953,7 +2034,7 @@ final class TabManager: NSObject, ObservableObject, WKNavigationDelegate, WKUIDe
             let isWebURL = (try? result.get().contains(.probableWebURL)) ?? false
             Task { @MainActor [weak self] in
                 guard let self else { return }
-                self.hasClipboardWebURL = isWebURL
+                if self.hasClipboardWebURL != isWebURL { self.hasClipboardWebURL = isWebURL }
                 guard isWebURL else { return }
                 guard let text = UIPasteboard.general.string?.trimmingCharacters(in: .whitespacesAndNewlines),
                       !text.isEmpty,
@@ -2217,18 +2298,8 @@ final class TabManager: NSObject, ObservableObject, WKNavigationDelegate, WKUIDe
     }
 
     nonisolated func download(_ download: WKDownload, decideDestinationUsing response: URLResponse, suggestedFilename: String, completionHandler: @escaping (URL?) -> Void) {
-        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
-            ?? FileManager.default.temporaryDirectory
-        let dir = docs.appendingPathComponent("Downloads", isDirectory: true)
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        let cleanName = suggestedFilename.isEmpty ? "download-\(Int(Date().timeIntervalSince1970))" : suggestedFilename
-        var dest = dir.appendingPathComponent(cleanName)
-        if FileManager.default.fileExists(atPath: dest.path) {
-            let stem = dest.deletingPathExtension().lastPathComponent
-            let ext = dest.pathExtension
-            let stamped = ext.isEmpty ? "\(stem)-\(Int(Date().timeIntervalSince1970))" : "\(stem)-\(Int(Date().timeIntervalSince1970)).\(ext)"
-            dest = dir.appendingPathComponent(stamped)
-        }
+        let cleanName = DownloadPaths.sanitizedFilename(suggestedFilename, fallbackURL: response.url)
+        let dest = DownloadPaths.uniqueDestination(for: cleanName)
         let dlKey = ObjectIdentifier(download)
         let sourceUrl = response.url?.absoluteString ?? ""
         let expectedLen = response.expectedContentLength
@@ -2286,7 +2357,7 @@ final class TabManager: NSObject, ObservableObject, WKNavigationDelegate, WKUIDe
             tab.topBackdropColor = nil
             tab.loadError = nil
             menuCommandsByTabId.removeValue(forKey: tab.id.uuidString)
-            if tab.id == activeTabId { activeTabMenuCommands = [] }
+            if tab.id == activeTabId, !activeTabMenuCommands.isEmpty { activeTabMenuCommands = [] }
         }
         applyWebDarkAppearance(to: webView, url: webView.url)
         syncWebViewState(webView)
@@ -2296,6 +2367,9 @@ final class TabManager: NSObject, ObservableObject, WKNavigationDelegate, WKUIDe
         if let tab = tabs.first(where: { $0.webView === webView }) {
             tab.topBackdropColor = nil
             tab.loadError = nil
+            // A new document is live: suggestions for the previous page no longer apply.
+            tab.matchedPasswords = []
+            tab.showAutofillBar = false
         }
         applyWebDarkAppearance(to: webView, url: webView.url)
         let enabled = effectiveWebDarkEnabled(for: webView.url)
@@ -2527,26 +2601,34 @@ final class TabManager: NSObject, ObservableObject, WKNavigationDelegate, WKUIDe
         case "userGesture":
             tab.markUserInteraction()
         case "media":
+            // Relayed from the page world: bound sizes and keep only http(s) URLs.
             guard let url = payload["url"] as? String,
-                  let ext = payload["ext"] as? String else { return }
-            let title = (payload["title"] as? String) ?? tab.title
+                  url.count <= 4096,
+                  url.lowercased().hasPrefix("http"),
+                  let ext = payload["ext"] as? String,
+                  ext.count <= 8 else { return }
+            let title = String(((payload["title"] as? String) ?? tab.title).prefix(300))
             if !tab.sniffedMedia.contains(where: { $0.url == url }) {
                 tab.sniffedMedia.insert(SniffedMediaItem(url: url, mediaExt: ext, title: title, pageUrl: tab.urlString), at: 0)
+                if tab.sniffedMedia.count > 200 { tab.sniffedMedia.removeLast() }
             }
         case "console":
-            let level = (payload["level"] as? String) ?? "log"
-            let msg = (payload["message"] as? String) ?? ""
+            // The page-world hook only reports while DevTools is open; ignore forged traffic otherwise.
+            guard devToolsActive else { return }
+            let level = String(((payload["level"] as? String) ?? "log").prefix(8))
+            let msg = String(((payload["message"] as? String) ?? "").prefix(600))
             tab.consoleLogs.append(ConsoleLogEntry(level: level, message: msg))
             if tab.consoleLogs.count > 200 { tab.consoleLogs.removeFirst() }
-            if devToolsActive { tab.devToolsRevision += 1 }
+            tab.devToolsRevision += 1
         case "network":
-            let method = (payload["method"] as? String) ?? "GET"
-            let url = (payload["url"] as? String) ?? ""
+            guard devToolsActive else { return }
+            let method = String(((payload["method"] as? String) ?? "GET").prefix(16))
+            let url = String(((payload["url"] as? String) ?? "").prefix(2048))
             let status = (payload["status"] as? Int) ?? 0
             let duration = (payload["durationMs"] as? Int) ?? 0
             tab.networkLogs.insert(NetworkLogEntry(method: method, url: url, status: status, durationMs: duration), at: 0)
             if tab.networkLogs.count > 200 { tab.networkLogs.removeLast() }
-            if devToolsActive { tab.devToolsRevision += 1 }
+            tab.devToolsRevision += 1
         case "videoState":
             let nextHasVideo = (payload["hasVideo"] as? Bool) ?? false
             let nextPaused = (payload["paused"] as? Bool) ?? true
@@ -2576,10 +2658,7 @@ final class TabManager: NSObject, ObservableObject, WKNavigationDelegate, WKUIDe
         case "passwordFocus":
             guard let trusted = trustedOrigin(from: message), let syncEngine else { return }
             let matches = syncEngine.passwords.filter { entry in
-                let storedHost = (URL(string: entry.origin)?.host ?? entry.origin).lowercased()
-                return storedHost == trusted.host
-                    || trusted.host.hasSuffix(".\(storedHost)")
-                    || storedHost.hasSuffix(".\(trusted.host)")
+                Self.credentialHostMatches(storedOrigin: entry.origin, pageHost: trusted.host)
             }
             tab.matchedPasswords = matches
             let shouldShow = !matches.isEmpty
@@ -2613,7 +2692,7 @@ final class TabManager: NSObject, ObservableObject, WKNavigationDelegate, WKUIDe
         wv.evaluateJavaScript(js, in: nil, in: .page, completionHandler: nil)
     }
 
-    func enqueueDirectDownload(url: URL, profileId: String, filename: String?, headers: [String: String]?, referer: String?) async -> (ok: Bool, downloadId: String?, error: String?) {
+    func enqueueDirectDownload(url: URL, profileId: String, filename: String?, headers: [String: String]?, referer: String?, isPrivate: Bool = false) async -> (ok: Bool, downloadId: String?, error: String?) {
         var req = URLRequest(url: url)
         if let headers {
             for (k, v) in headers { req.setValue(v, forHTTPHeaderField: k) }
@@ -2622,26 +2701,23 @@ final class TabManager: NSObject, ObservableObject, WKNavigationDelegate, WKUIDe
             req.setValue(referer, forHTTPHeaderField: "Referer")
         }
         let recId = UUID()
-        let fallbackName = url.lastPathComponent.isEmpty ? "download-\(Int(Date().timeIntervalSince1970))" : url.lastPathComponent
-        let cleanName = (filename?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false) ? filename! : fallbackName
+        let cleanName = DownloadPaths.sanitizedFilename(filename, fallbackURL: url)
         downloads.insert(DownloadRecord(id: recId, filename: cleanName, sourceURL: url.absoluteString, localURL: nil, byteCount: 0, status: .downloading, errorMessage: nil, createdAt: Date()), at: 0)
         showToast(L10n.t("开始下载：\(cleanName)", "Downloading: \(cleanName)"))
         do {
-            let (tmpUrl, _) = try await URLSession.shared.download(for: req)
-            let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first ?? FileManager.default.temporaryDirectory
-            let dir = docs.appendingPathComponent("Downloads", isDirectory: true)
-            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-            let dest = dir.appendingPathComponent(cleanName)
-            try? FileManager.default.removeItem(at: dest)
+            let session = ProfileNetworkSessions.shared.session(for: profileFor(id: profileId), isPrivate: isPrivate)
+            let (tmpUrl, _) = try await session.download(for: req)
+            let dest = DownloadPaths.uniqueDestination(for: cleanName)
             try FileManager.default.moveItem(at: tmpUrl, to: dest)
             if let idx = downloads.firstIndex(where: { $0.id == recId }) {
                 downloads[idx].status = .completed
                 downloads[idx].localURL = dest
+                downloads[idx].filename = dest.lastPathComponent
                 if let attrs = try? FileManager.default.attributesOfItem(atPath: dest.path), let size = attrs[.size] as? NSNumber {
                     downloads[idx].byteCount = size.int64Value
                 }
             }
-            showToast(L10n.t("下载完成：\(cleanName)", "Downloaded: \(cleanName)"))
+            showToast(L10n.t("下载完成：\(dest.lastPathComponent)", "Downloaded: \(dest.lastPathComponent)"))
             return (true, recId.uuidString, nil)
         } catch {
             if let idx = downloads.firstIndex(where: { $0.id == recId }) {
@@ -2655,27 +2731,32 @@ final class TabManager: NSObject, ObservableObject, WKNavigationDelegate, WKUIDe
     private func handleUserscriptBridgeMessage(_ message: WKScriptMessage) {
         guard let body = message.body as? [String: Any],
               let action = body["action"] as? String,
-              let scriptId = body["scriptId"] as? String,
-              let profileId = body["profileId"] as? String else { return }
+              let scriptId = body["scriptId"] as? String else { return }
         guard let tok = body["token"] as? String,
               UserscriptRuntime.shared.isValidBridgeToken(tok, scriptId: scriptId) else {
             return
         }
+        // The identity comes from the tab that sent the message, never from the page payload,
+        // so a script cannot read or write another identity's storage or network session.
+        guard let sourceTab = tabs.first(where: { $0.webView === message.webView }) else { return }
+        let profileId = sourceTab.profileId
 
         switch action {
         case "setValue":
             guard let key = body["key"] as? String else { return }
             UserscriptStorageStore.shared.setValue(profileId: profileId, scriptId: scriptId, key: key, value: body["value"])
+            scheduleUserscriptStorageRefresh(profileId: profileId)
         case "deleteValue":
             guard let key = body["key"] as? String else { return }
             UserscriptStorageStore.shared.deleteValue(profileId: profileId, scriptId: scriptId, key: key)
+            scheduleUserscriptStorageRefresh(profileId: profileId)
         case "openInTab":
             guard let rawUrl = body["url"] as? String,
                   let url = URL(string: rawUrl),
                   let scheme = url.scheme?.lowercased(),
                   scheme == "http" || scheme == "https" else { return }
             let activate = (body["activate"] as? Bool) ?? true
-            createTab(url: url, profileId: profileId, activate: activate)
+            createTab(url: url, profileId: profileId, isPrivate: sourceTab.isPrivate, activate: activate)
         case "setClipboard":
             if let text = body["text"] as? String {
                 UIPasteboard.general.string = text
@@ -2717,8 +2798,11 @@ final class TabManager: NSObject, ObservableObject, WKNavigationDelegate, WKUIDe
             let headers = body["headers"] as? [String: String]
             let referer = body["referer"] as? String
             weak var targetWebView = message.webView
+            let isPrivate = sourceTab.isPrivate
+            let replyWorld: WKContentWorld = message.world == .page ? .page : .defaultClient
+            let replyFrame = message.frameInfo
             Task { @MainActor in
-                let res = await self.enqueueDirectDownload(url: url, profileId: profileId, filename: fname, headers: headers, referer: referer)
+                let res = await self.enqueueDirectDownload(url: url, profileId: profileId, filename: fname, headers: headers, referer: referer, isPrivate: isPrivate)
                 var payload: [String: Any] = ["ok": res.ok]
                 if let did = res.downloadId { payload["downloadId"] = did }
                 if let err = res.error { payload["error"] = err }
@@ -2727,8 +2811,7 @@ final class TabManager: NSObject, ObservableObject, WKNavigationDelegate, WKUIDe
                       let reqIdData = try? JSONSerialization.data(withJSONObject: [reqId]),
                       let reqIdArrStr = String(data: reqIdData, encoding: .utf8) else { return }
                 let js = "window.__prismGmXhrCallback && window.__prismGmXhrCallback(\(reqIdArrStr)[0], \(jsonStr));"
-                targetWebView?.evaluateJavaScript(js, in: nil, in: .defaultClient, completionHandler: nil)
-                targetWebView?.evaluateJavaScript(js, in: nil, in: .page, completionHandler: nil)
+                targetWebView?.evaluateJavaScript(js, in: replyFrame, in: replyWorld, completionHandler: nil)
             }
         case "xhr":
             guard let reqId = body["reqId"] as? String,
@@ -2751,11 +2834,16 @@ final class TabManager: NSObject, ObservableObject, WKNavigationDelegate, WKUIDe
             if let dataStr, method != "GET", method != "HEAD" {
                 req.httpBody = dataStr.data(using: .utf8)
             }
+            let session = ProfileNetworkSessions.shared.session(for: profileFor(id: profileId), isPrivate: sourceTab.isPrivate)
+            // Reply into the world the script runs in; page-world scripts never saw the
+            // callback before because it was only delivered to the isolated world.
+            let replyWorld: WKContentWorld = message.world == .page ? .page : .defaultClient
+            let replyFrame = message.frameInfo
 
             Task.detached {
                 var resultPayload: [String: Any]
                 do {
-                    let (data, resp) = try await URLSession.shared.data(for: req)
+                    let (data, resp) = try await session.data(for: req)
                     let http = resp as? HTTPURLResponse
                     var rawHeaders: [String] = []
                     http?.allHeaderFields.forEach { k, v in
@@ -2790,7 +2878,7 @@ final class TabManager: NSObject, ObservableObject, WKNavigationDelegate, WKUIDe
                       let reqIdArrStr = String(data: reqIdData, encoding: .utf8) else { return }
                 let js = "window.__prismGmXhrCallback && window.__prismGmXhrCallback(\(reqIdArrStr)[0], \(jsonStr));"
                 await MainActor.run {
-                    targetWebView?.evaluateJavaScript(js, in: nil, in: .defaultClient, completionHandler: nil)
+                    targetWebView?.evaluateJavaScript(js, in: replyFrame, in: replyWorld, completionHandler: nil)
                 }
             }
         default:

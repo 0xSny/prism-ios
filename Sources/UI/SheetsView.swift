@@ -1809,11 +1809,15 @@ struct BookmarksHistorySheetView: View {
         return syncEngine.history.filter { $0.title.lowercased().contains(q) || $0.url.lowercased().contains(q) }
     }
 
-    private func relativeVisitTime(_ ms: Double) -> String {
-        let dt = Date(timeIntervalSince1970: ms / 1000.0)
+    private static let relativeFormatter: RelativeDateTimeFormatter = {
         let fmt = RelativeDateTimeFormatter()
         fmt.unitsStyle = .short
-        return fmt.localizedString(for: dt, relativeTo: Date())
+        return fmt
+    }()
+
+    private func relativeVisitTime(_ ms: Double) -> String {
+        let dt = Date(timeIntervalSince1970: ms / 1000.0)
+        return Self.relativeFormatter.localizedString(for: dt, relativeTo: Date())
     }
 }
 

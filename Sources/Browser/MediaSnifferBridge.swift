@@ -145,16 +145,32 @@ enum MediaSnifferScripts {
         } catch (e) {}
       };
 
+      // The page world can dispatch this event too, so only low-trust telemetry is relayed.
+      // Anything that grants capability (user gestures, passwords, video state) is produced
+      // here in the isolated world and never accepted from the page.
+      const __pageRelayTypes = new Set(['media', 'console', 'network']);
       document.addEventListener(__msgEvent, (e) => {
         try {
           const raw = e && e.detail;
-          if (typeof raw !== 'string') return;
+          if (typeof raw !== 'string' || raw.length > 8192) return;
           const msg = JSON.parse(raw);
-          if (msg && typeof msg.type === 'string' && msg.payload && typeof msg.payload === 'object') {
+          if (msg && __pageRelayTypes.has(msg.type) && msg.payload && typeof msg.payload === 'object') {
             post(msg.type, msg.payload);
           }
         } catch (_) {}
       }, true);
+
+      // Trusted user gestures, observed from the isolated world (page scripts cannot forge isTrusted).
+      let __lastGesturePostAt = 0;
+      ['pointerdown', 'touchstart', 'keydown', 'click'].forEach((evtName) => {
+        window.addEventListener(evtName, (e) => {
+          if (!e || e.isTrusted !== true) return;
+          const now = Date.now();
+          if (now - __lastGesturePostAt < 100) return;
+          __lastGesturePostAt = now;
+          post('userGesture', {});
+        }, { capture: true, passive: true });
+      });
 
       const mediaExtRegex = /\\.(mp4|m3u8|webm|mov|m4v|mp3|m4a)(\\?|#|$)/i;
       const reportedMedia = new Set();
@@ -1009,7 +1025,7 @@ final class BackgroundMediaController {
         }
 
         do {
-            let (tempUrl, _) = try await URLSession.shared.download(from: url)
+            let (tempUrl, _) = try await ProfileNetworkSessions.shared.activeSession.download(from: url)
             let ext = url.pathExtension.isEmpty ? "mp4" : url.pathExtension
             let destUrl = FileManager.default.temporaryDirectory.appendingPathComponent("prism-media-\(Int(Date().timeIntervalSince1970)).\(ext)")
             try? FileManager.default.removeItem(at: destUrl)
@@ -1017,6 +1033,7 @@ final class BackgroundMediaController {
 
             let auth = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
             if auth == .authorized || auth == .limited {
+                defer { try? FileManager.default.removeItem(at: destUrl) }
                 try await PHPhotoLibrary.shared().performChanges {
                     PHAssetChangeRequest.creationRequestForAssetFromVideo(atFileURL: destUrl)
                 }

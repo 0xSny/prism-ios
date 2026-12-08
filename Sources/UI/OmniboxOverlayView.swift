@@ -57,9 +57,7 @@ private final class OmniboxRemoteSuggester: ObservableObject {
     }
 
     nonisolated private static func fetchRemote(query: String, engine: SearchEngineOption) async -> [String] {
-        guard let encoded = query.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) else {
-            return []
-        }
+        let encoded = query.urlQueryValueEncoded
         let endpointStr: String
         switch engine {
         case .bing:
@@ -75,7 +73,7 @@ private final class OmniboxRemoteSuggester: ObservableObject {
         var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 1.5)
         req.setValue("application/json, text/plain, */*", forHTTPHeaderField: "Accept")
         do {
-            let (data, resp) = try await URLSession.shared.data(for: req)
+            let (data, resp) = try await ProfileNetworkSessions.shared.activeSession.data(for: req)
             guard let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
                 return []
             }

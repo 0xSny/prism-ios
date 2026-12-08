@@ -1,4 +1,5 @@
 import CryptoKit
+import ImageIO
 import SwiftUI
 import UIKit
 
@@ -8,6 +9,10 @@ final class FaviconLoader {
 
     private let cache = NSCache<NSString, UIImage>()
     private var inFlight: Set<String> = []
+    /// Hosts whose icon could not be fetched; retried after a cooldown instead of on every
+    /// appearance (scrolling history used to re-request the same failing hosts repeatedly).
+    private var failedAt: [String: Date] = [:]
+    private static let failureCooldown: TimeInterval = 10 * 60
     private var waiters: [String: [(UIImage?) -> Void]] = [:]
     private let diskCacheDir: URL
     private static let diskCacheTTL: TimeInterval = 7 * 24 * 60 * 60
@@ -44,6 +49,10 @@ final class FaviconLoader {
         }
         if let hit = cachedImage(forHost: host) {
             completion(hit)
+            return
+        }
+        if let failed = failedAt[host], Date().timeIntervalSince(failed) < Self.failureCooldown {
+            completion(nil)
             return
         }
         waiters[host, default: []].append(completion)
@@ -85,11 +94,24 @@ final class FaviconLoader {
         return try? Data(contentsOf: url)
     }
 
+    /// Decodes straight to a small thumbnail; some sites serve multi-hundred-pixel favicon.ico
+    /// files that were previously kept full size in memory for a 24 pt badge.
     nonisolated private static func decodeValidIcon(from data: Data) -> UIImage? {
-        guard let img = UIImage(data: data), img.size.width >= 8, img.size.height >= 8 else {
+        let options: [CFString: Any] = [kCGImageSourceShouldCache: false]
+        guard let source = CGImageSourceCreateWithData(data as CFData, options as CFDictionary) else {
             return nil
         }
-        return img
+        let thumbOptions: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceThumbnailMaxPixelSize: 128,
+        ]
+        guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbOptions as CFDictionary),
+              cgImage.width >= 8, cgImage.height >= 8 else {
+            return nil
+        }
+        return UIImage(cgImage: cgImage)
     }
 
     nonisolated private static func fetchIconWithFallback(host: String) async -> Data? {
@@ -111,7 +133,7 @@ final class FaviconLoader {
     }
 
     nonisolated private static func fetchIconData(request: URLRequest) async -> Data? {
-        guard let (data, resp) = try? await URLSession.shared.data(for: request),
+        guard let (data, resp) = try? await ProfileNetworkSessions.shared.activeSession.data(for: request),
               let http = resp as? HTTPURLResponse,
               (200...299).contains(http.statusCode) else {
             return nil
@@ -123,6 +145,9 @@ final class FaviconLoader {
         inFlight.remove(host)
         if let image {
             cache.setObject(image, forKey: host as NSString)
+            failedAt.removeValue(forKey: host)
+        } else {
+            failedAt[host] = Date()
         }
         let callbacks = waiters.removeValue(forKey: host) ?? []
         for cb in callbacks {
@@ -193,7 +218,9 @@ struct FaviconView: View {
         let badgeColor: Color = {
             if let accentHex, let c = Color(hex: accentHex) { return c }
             let palette: [Color] = [.blue, .indigo, .purple, .teal, .orange, .pink, .cyan]
-            let idx = abs(host.hashValue) % palette.count
+            // String.hashValue is randomised per launch, which recoloured every badge on restart.
+            let stableHash = host.unicodeScalars.reduce(UInt32(2166136261)) { ($0 ^ $1.value) &* 16777619 }
+            let idx = Int(stableHash % UInt32(palette.count))
             return palette[idx]
         }()
 

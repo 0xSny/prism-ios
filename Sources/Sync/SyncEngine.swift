@@ -12,11 +12,14 @@ struct SyncTombstone: Codable, Equatable, Sendable {
     var updatedAt: Double
 }
 
+/// Serialises cache writes off the main thread. The cache holds passwords and history, so it
+/// is always sealed with the device key (see `CryptoVault.sealLocal`); if the key is not
+/// available the write is skipped rather than falling back to plaintext.
 private actor LocalCacheWriter {
     func write<T: Encodable & Sendable>(_ snapshot: T, to url: URL) {
-        if let data = try? JSONEncoder().encode(snapshot) {
-            try? data.write(to: url, options: .atomic)
-        }
+        guard let plain = try? JSONEncoder().encode(snapshot),
+              let sealed = CryptoVault.sealLocal(plain) else { return }
+        try? sealed.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
     }
 }
 
@@ -117,6 +120,11 @@ final class SyncEngine: ObservableObject {
 
     private let cacheDir: URL
     private let cacheWriter = LocalCacheWriter()
+    private var localCacheSaveTask: Task<Void, Never>?
+    /// Set when an encrypted cache exists but cannot be opened yet (e.g. Keychain locked).
+    /// Writing in that state would replace the user's data with an empty snapshot.
+    private var localCacheUnreadable = false
+    private var profilesFileUnreadable = false
     private var profilesFileURL: URL { cacheDir.appendingPathComponent("profiles-local.json") }
     var onRemotePortableSettings: ((PortableSettings) -> Void)?
     var onProfilesChanged: (() -> Void)?
@@ -197,6 +205,7 @@ final class SyncEngine: ObservableObject {
     }
 
     func flushPendingBeforeBackground() async {
+        await flushLocalCache()
         guard loggedIn && unlocked && !dirtyScopes.isEmpty else { return }
         debounceTask?.cancel()
         await syncNow(forceFullPull: false)
@@ -288,8 +297,9 @@ final class SyncEngine: ObservableObject {
     func login(email rawEmail: String, password: String) async -> Bool {
         lastError = nil
         let cleanEmail = rawEmail.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard let encodedEmail = cleanEmail.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
-              let paramsUrl = URL(string: "\(serverUrl)/api/auth/params?email=\(encodedEmail)") else {
+        // `+` in addresses like name+tag@example.com must be escaped or the server sees a space.
+        let encodedEmail = cleanEmail.urlQueryValueEncoded
+        guard let paramsUrl = URL(string: "\(serverUrl)/api/auth/params?email=\(encodedEmail)") else {
             return false
         }
         do {
@@ -1473,8 +1483,10 @@ final class SyncEngine: ObservableObject {
 
     // MARK: - Local JSON Cache
 
-    func saveLocalCache() {
-        let snap = SyncDiskSnapshot(
+    private var localCacheURL: URL { cacheDir.appendingPathComponent("vault-state.json") }
+
+    private func makeLocalCacheSnapshot() -> SyncDiskSnapshot {
+        SyncDiskSnapshot(
             bookmarks: bookmarks,
             passwords: passwords,
             history: Array(history.prefix(500)),
@@ -1485,11 +1497,43 @@ final class SyncEngine: ObservableObject {
             pendingTombstones: pendingTombstones,
             lastPushedHashes: lastPushedHashes
         )
-        let url = cacheDir.appendingPathComponent("vault-state.json")
-        let writer = cacheWriter
-        Task.detached(priority: .utility) {
-            await writer.write(snap, to: url)
+    }
+
+    /// Debounced: every page load records history, and the snapshot (bookmarks, passwords,
+    /// scripts, plugins) was re-encoded and rewritten on each one.
+    func saveLocalCache() {
+        guard !localCacheUnreadable else { return }
+        localCacheSaveTask?.cancel()
+        localCacheSaveTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 800_000_000)
+            guard !Task.isCancelled, let self else { return }
+            self.localCacheSaveTask = nil
+            let snap = self.makeLocalCacheSnapshot()
+            let url = self.localCacheURL
+            let writer = self.cacheWriter
+            Task.detached(priority: .utility) {
+                await writer.write(snap, to: url)
+            }
         }
+    }
+
+    /// Writes any pending cache change now (app going to the background).
+    func flushLocalCache() async {
+        guard !localCacheUnreadable, localCacheSaveTask != nil else { return }
+        localCacheSaveTask?.cancel()
+        localCacheSaveTask = nil
+        await cacheWriter.write(makeLocalCacheSnapshot(), to: localCacheURL)
+    }
+
+    /// Reads a cache file in either the sealed or the legacy plaintext format.
+    /// `unreadable` is true when the file is sealed but cannot be opened right now.
+    private func readLocalFile(_ url: URL) -> (data: Data?, unreadable: Bool, legacy: Bool) {
+        guard let raw = try? Data(contentsOf: url) else { return (nil, false, false) }
+        if CryptoVault.isSealedLocal(raw) {
+            guard let opened = CryptoVault.openLocal(raw) else { return (nil, true, false) }
+            return (opened, false, false)
+        }
+        return (raw, false, true)
     }
 
     private func normalizedProfiles(_ raw: [BrowserProfile]) -> [BrowserProfile] {
@@ -1504,21 +1548,31 @@ final class SyncEngine: ObservableObject {
         return deduped
     }
 
+    /// Profiles can carry proxy credentials, so they are sealed like the main cache. Unlike the
+    /// cache, profile edits must not be lost: if the device key is unavailable the file is
+    /// written in the legacy plaintext format and sealed again on the next save.
     private func saveProfilesImmediately() {
-        if let data = try? JSONEncoder().encode(profiles) {
-            try? data.write(to: profilesFileURL, options: .atomic)
-        }
+        guard !profilesFileUnreadable, let data = try? JSONEncoder().encode(profiles) else { return }
+        let payload = CryptoVault.sealLocal(data) ?? data
+        try? payload.write(to: profilesFileURL, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
     }
 
     private func loadLocalProfiles() {
-        if let data = try? Data(contentsOf: profilesFileURL),
+        let profilesFile = readLocalFile(profilesFileURL)
+        if profilesFile.unreadable {
+            profilesFileUnreadable = true
+            return
+        }
+        if let data = profilesFile.data,
            let decoded = try? JSONDecoder().decode([BrowserProfile].self, from: data),
            !decoded.isEmpty {
             self.profiles = normalizedProfiles(decoded)
+            if profilesFile.legacy {
+                saveProfilesImmediately()
+            }
             return
         }
-        let vaultUrl = cacheDir.appendingPathComponent("vault-state.json")
-        if let vData = try? Data(contentsOf: vaultUrl),
+        if let vData = readLocalFile(localCacheURL).data,
            let snap = try? JSONDecoder().decode(SyncDiskSnapshot.self, from: vData),
            !snap.profiles.isEmpty {
             self.profiles = normalizedProfiles(snap.profiles)
@@ -1527,8 +1581,12 @@ final class SyncEngine: ObservableObject {
     }
 
     private func loadLocalCache() {
-        let url = cacheDir.appendingPathComponent("vault-state.json")
-        guard let data = try? Data(contentsOf: url),
+        let file = readLocalFile(localCacheURL)
+        if file.unreadable {
+            localCacheUnreadable = true
+            return
+        }
+        guard let data = file.data,
               let snap = try? JSONDecoder().decode(SyncDiskSnapshot.self, from: data) else { return }
         self.bookmarks = snap.bookmarks
         self.passwords = snap.passwords
@@ -1542,5 +1600,9 @@ final class SyncEngine: ObservableObject {
         self.sidebarPlugins = snap.sidebarPlugins ?? []
         self.pendingTombstones = (snap.pendingTombstones ?? []).filter { $0.scope != "profiles" }
         self.lastPushedHashes = (snap.lastPushedHashes ?? [:]).filter { !$0.key.hasPrefix("profiles|") }
+        if file.legacy {
+            // Re-write the legacy plaintext cache (passwords included) in sealed form.
+            saveLocalCache()
+        }
     }
 }

@@ -197,7 +197,7 @@ final class SmartOmniboxEngine: ObservableObject {
             let hitBang = (site.bang?.lowercased() == trigger)
             let hitAlias = site.aliases.contains(where: { $0.lowercased() == trigger })
             if hitBang || hitAlias {
-                let encoded = keyword.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? keyword
+                let encoded = keyword.urlQueryValueEncoded
                 let target = template.replacingOccurrences(of: "{q}", with: encoded)
                 return QuickWebsiteSearchMatch(
                     siteName: site.title,

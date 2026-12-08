@@ -209,4 +209,77 @@ enum CryptoVault {
         ]
         SecItemDelete(query as CFDictionary)
     }
+
+    // MARK: - Local At-Rest Encryption
+
+    static let localCacheKeyAccount = "local-cache-key-v1"
+    private static let localCacheMagic = Data("PRISMLC1".utf8)
+    private static let localKeyLock = NSLock()
+    private static var cachedLocalKey: SymmetricKey?
+
+    /// Device key for the on-disk sync cache (passwords, history, bookmarks), kept in the
+    /// Keychain. `AfterFirstUnlock` (not ThisDeviceOnly) so encrypted backups restore with it.
+    static func localCacheKey() -> SymmetricKey? {
+        localKeyLock.lock()
+        defer { localKeyLock.unlock() }
+        if let cachedLocalKey {
+            return cachedLocalKey
+        }
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: keychainService,
+            kSecAttrAccount as String: localCacheKeyAccount,
+            kSecReturnData as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne,
+        ]
+        var result: AnyObject?
+        let status = SecItemCopyMatching(query as CFDictionary, &result)
+        if status == errSecSuccess, let data = result as? Data, data.count == keyLengthBytes {
+            let key = SymmetricKey(data: data)
+            cachedLocalKey = key
+            return key
+        }
+        guard status == errSecItemNotFound else {
+            // Keychain locked or unavailable: do not create a new key that would orphan old data.
+            return nil
+        }
+        var bytes = Data(count: keyLengthBytes)
+        let rc = bytes.withUnsafeMutableBytes { SecRandomCopyBytes(kSecRandomDefault, keyLengthBytes, $0.baseAddress!) }
+        guard rc == errSecSuccess else { return nil }
+        let attrs: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: keychainService,
+            kSecAttrAccount as String: localCacheKeyAccount,
+            kSecValueData as String: bytes,
+            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlock,
+        ]
+        guard SecItemAdd(attrs as CFDictionary, nil) == errSecSuccess else { return nil }
+        let key = SymmetricKey(data: bytes)
+        cachedLocalKey = key
+        return key
+    }
+
+    /// Seals `plaintext` as `magic || AES-GCM combined box`.
+    static func sealLocal(_ plaintext: Data) -> Data? {
+        guard let key = localCacheKey(),
+              let combined = try? AES.GCM.seal(plaintext, using: key).combined else {
+            return nil
+        }
+        return localCacheMagic + combined
+    }
+
+    /// Opens data written by `sealLocal`. Returns nil for legacy plaintext files.
+    static func openLocal(_ data: Data) -> Data? {
+        guard data.count > localCacheMagic.count,
+              data.prefix(localCacheMagic.count) == localCacheMagic,
+              let key = localCacheKey(),
+              let box = try? AES.GCM.SealedBox(combined: data.dropFirst(localCacheMagic.count)) else {
+            return nil
+        }
+        return try? AES.GCM.open(box, using: key)
+    }
+
+    static func isSealedLocal(_ data: Data) -> Bool {
+        data.count > localCacheMagic.count && data.prefix(localCacheMagic.count) == localCacheMagic
+    }
 }

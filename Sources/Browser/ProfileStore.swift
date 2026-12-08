@@ -22,6 +22,7 @@ final class ProfileDataStoreRegistry {
     }
 
     func resetPrivateDataStore() async {
+        ProfileNetworkSessions.shared.resetPrivateSessions()
         guard let store = privateDataStore else { return }
         privateDataStore = nil
         let types = WKWebsiteDataStore.allWebsiteDataTypes()

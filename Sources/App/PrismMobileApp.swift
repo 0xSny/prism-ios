@@ -189,6 +189,27 @@ final class PrismSceneDelegate: UIResponder, UIWindowSceneDelegate {
         let state = PrismAppStateContainer.shared
         state.handoffService.pauseForBackground()
         state.tabManager.saveSessionImmediately()
-        Task { await state.syncEngine.flushPendingBeforeBackground() }
+        UserscriptStorageStore.shared.flushPending()
+        // Ask for background time so the cache write and final sync are not cut off by suspension.
+        let bgTask = BackgroundTaskToken()
+        bgTask.id = UIApplication.shared.beginBackgroundTask(withName: "prism.flush") {
+            // UIKit calls the expiration handler on the main thread.
+            MainActor.assumeIsolated { bgTask.end() }
+        }
+        Task { @MainActor in
+            await state.syncEngine.flushPendingBeforeBackground()
+            bgTask.end()
+        }
+    }
+}
+
+@MainActor
+private final class BackgroundTaskToken {
+    var id: UIBackgroundTaskIdentifier = .invalid
+
+    func end() {
+        guard id != .invalid else { return }
+        UIApplication.shared.endBackgroundTask(id)
+        id = .invalid
     }
 }

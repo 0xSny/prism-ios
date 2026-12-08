@@ -127,7 +127,7 @@ enum TranslatorService {
         req.httpBody = "q=\(encodedPayload)".data(using: .utf8)
 
         do {
-            let (data, resp) = try await URLSession.shared.data(for: req)
+            let (data, resp) = try await ProfileNetworkSessions.shared.activeSession.data(for: req)
             guard let http = resp as? HTTPURLResponse, http.statusCode == 200,
                   let root = try JSONSerialization.jsonObject(with: data) as? [Any],
                   let sentences = root.first as? [[Any]] else {

@@ -34,7 +34,7 @@ enum SearchEngineOption: String, Codable, CaseIterable, Sendable {
     }
 
     func searchURL(for query: String) -> URL? {
-        let encoded = query.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? query
+        let encoded = query.urlQueryValueEncoded
         switch self {
         case .google:
             return URL(string: "https://www.google.com/search?q=\(encoded)")
@@ -45,6 +45,15 @@ enum SearchEngineOption: String, Codable, CaseIterable, Sendable {
         case .baidu:
             return URL(string: "https://www.baidu.com/s?wd=\(encoded)")
         }
+    }
+}
+
+extension String {
+    /// Percent-encodes a single query value. `.urlQueryAllowed` keeps `&`, `=`, `+` and `#`,
+    /// so "c++" searched for "c  ", "a&b" lost "&b", and "#tag" became a fragment.
+    var urlQueryValueEncoded: String {
+        let unreserved = CharacterSet(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~")
+        return addingPercentEncoding(withAllowedCharacters: unreserved) ?? self
     }
 }
 

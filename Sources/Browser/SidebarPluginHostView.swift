@@ -934,26 +934,51 @@ private struct SidebarPluginWebView: UIViewRepresentable {
         private var pendingBridgeReplies: [String: (Result<Any?, Error>) -> Void] = [:]
         private var observerTokens: [NSObjectProtocol] = []
         private var activeNetTasks: [String: URLSessionDataTask] = [:]
-        private var activeNativeTasks: [String: URLSessionDataTask] = [:]
+        private var activeNativeTasks: [String: URLSessionTask] = [:]
         private lazy var pluginTempDir: URL = {
             FileManager.default.temporaryDirectory
                 .appendingPathComponent("prism-plugin-temp", isDirectory: true)
                 .appendingPathComponent(plugin.id.replacingOccurrences(of: "/", with: "_"), isDirectory: true)
         }()
 
+        /// Plugins may only touch their own temp folder and the Downloads folder. Absolute paths
+        /// outside those roots used to be honoured, letting a plugin overwrite app data.
         private func resolveTempOrDocsPath(_ rawPath: String, docsDir: URL) -> URL {
             let trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
             if trimmed.hasPrefix("@temp/") {
                 let rel = String(trimmed.dropFirst("@temp/".count))
-                let safeRel = (rel as NSString).lastPathComponent
+                let safeRel = DownloadPaths.sanitizedFilename(rel, fallbackURL: nil)
                 try? FileManager.default.createDirectory(at: pluginTempDir, withIntermediateDirectories: true)
-                return pluginTempDir.appendingPathComponent(safeRel.isEmpty ? "temp.bin" : safeRel)
+                return pluginTempDir.appendingPathComponent(safeRel)
             }
             if trimmed.hasPrefix("/") {
-                return URL(fileURLWithPath: trimmed)
+                let absolute = URL(fileURLWithPath: trimmed)
+                if DownloadPaths.isContained(absolute, in: [pluginTempDir, docsDir]) {
+                    return absolute
+                }
             }
-            let safeName = (trimmed as NSString).lastPathComponent
-            return docsDir.appendingPathComponent(safeName.isEmpty ? "download.bin" : safeName)
+            let safeName = DownloadPaths.sanitizedFilename(trimmed, fallbackURL: nil)
+            return docsDir.appendingPathComponent(safeName)
+        }
+
+        /// Accepts http(s) media URLs, or local files inside the plugin's own folders.
+        private func resolveMediaInput(_ raw: String, docsDir: URL) -> URL? {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return nil }
+            if trimmed.hasPrefix("@temp/") {
+                return resolveTempOrDocsPath(trimmed, docsDir: docsDir)
+            }
+            if let url = URL(string: trimmed), let scheme = url.scheme?.lowercased() {
+                if scheme == "http" || scheme == "https" {
+                    return url
+                }
+                if scheme == "file" {
+                    return DownloadPaths.isContained(url, in: [pluginTempDir, docsDir]) ? url : nil
+                }
+                return nil
+            }
+            let local = URL(fileURLWithPath: trimmed)
+            return DownloadPaths.isContained(local, in: [pluginTempDir, docsDir]) ? local : nil
         }
 
         @MainActor
@@ -1739,7 +1764,7 @@ private struct SidebarPluginWebView: UIViewRepresentable {
                 }
                 var req = URLRequest(url: url)
                 req.httpMethod = method.uppercased()
-                URLSession.shared.dataTask(with: req) { data, resp, err in
+                ProfileNetworkSessions.shared.session(for: profile).dataTask(with: req) { data, resp, err in
                     if let err {
                         return self.reply(id, ok: true, data: ["ok": false, "status": 0, "headers": [:], "body": "", "error": err.localizedDescription])
                     }
@@ -1771,26 +1796,44 @@ private struct SidebarPluginWebView: UIViewRepresentable {
                 if let hdrs = params["headers"] as? [String: String] {
                     for (k, v) in hdrs { req.setValue(v, forHTTPHeaderField: k) }
                 }
-                let task = URLSession.shared.dataTask(with: req) { data, resp, err in
-                    if !taskId.isEmpty { self.activeNativeTasks.removeValue(forKey: taskId) }
+                // Download to a temp file and move/append it in 1 MB chunks: the old data task held
+                // the whole response in memory, which gets large videos killed by the system.
+                let session = ProfileNetworkSessions.shared.session(for: profile)
+                let task = session.downloadTask(with: req) { tmpUrl, resp, err in
+                    if !taskId.isEmpty {
+                        DispatchQueue.main.async { self.activeNativeTasks.removeValue(forKey: taskId) }
+                    }
                     if let err {
                         return self.reply(id, ok: true, data: ["ok": false, "bytesWritten": existingBytes, "resumed": false, "error": err.localizedDescription])
                     }
                     let http = resp as? HTTPURLResponse
-                    let body = data ?? Data()
+                    let status = http?.statusCode ?? 200
+                    guard let tmpUrl, (200..<300).contains(status) else {
+                        return self.reply(id, ok: true, data: ["ok": false, "bytesWritten": existingBytes, "resumed": false, "error": "HTTP \(status)"])
+                    }
                     do {
                         let written: Int64
                         let resumed: Bool
-                        if http?.statusCode == 206 && existingBytes > 0 {
-                            let handle = try FileHandle(forWritingTo: outUrl)
-                            try handle.seekToEnd()
-                            try handle.write(contentsOf: body)
-                            try handle.close()
-                            written = existingBytes + Int64(body.count)
+                        let added = (try? FileManager.default.attributesOfItem(atPath: tmpUrl.path)[.size] as? Int64) ?? 0
+                        if status == 206 && existingBytes > 0 {
+                            let reader = try FileHandle(forReadingFrom: tmpUrl)
+                            let writer = try FileHandle(forWritingTo: outUrl)
+                            defer {
+                                try? reader.close()
+                                try? writer.close()
+                            }
+                            try writer.seekToEnd()
+                            while let chunk = try reader.read(upToCount: 1 << 20), !chunk.isEmpty {
+                                try writer.write(contentsOf: chunk)
+                            }
+                            written = existingBytes + added
                             resumed = true
                         } else {
-                            try body.write(to: outUrl, options: .atomic)
-                            written = Int64(body.count)
+                            if FileManager.default.fileExists(atPath: outUrl.path) {
+                                try FileManager.default.removeItem(at: outUrl)
+                            }
+                            try FileManager.default.moveItem(at: tmpUrl, to: outUrl)
+                            written = added
                             resumed = false
                         }
                         if !taskId.isEmpty {
@@ -1818,26 +1861,24 @@ private struct SidebarPluginWebView: UIViewRepresentable {
                     ?? FileManager.default.temporaryDirectory
                 let rawV = params["videoPath"] as? String ?? (params["videoUrl"] as? String ?? "")
                 let rawA = params["audioPath"] as? String ?? (params["audioUrl"] as? String ?? "")
-                let resolvedV: URL? = rawV.hasPrefix("@temp/")
-                    ? resolveTempOrDocsPath(rawV, docsDir: docsDir)
-                    : (URL(string: rawV) ?? Optional(URL(fileURLWithPath: rawV)))
-                guard let vUrl = resolvedV else {
+                guard let vUrl = resolveMediaInput(rawV, docsDir: docsDir) else {
                     return reply(id, ok: true, data: ["ok": false, "engine": "avfoundation", "error": "Invalid videoUrl"])
                 }
-                let aUrl: URL? = rawA.isEmpty ? nil : (rawA.hasPrefix("@temp/") ? resolveTempOrDocsPath(rawA, docsDir: docsDir) : (URL(string: rawA) ?? URL(fileURLWithPath: rawA)))
+                let aUrl: URL? = rawA.isEmpty ? nil : resolveMediaInput(rawA, docsDir: docsDir)
+                if !rawA.isEmpty && aUrl == nil {
+                    return reply(id, ok: true, data: ["ok": false, "engine": "avfoundation", "error": "Invalid audioUrl"])
+                }
                 let rawOut = (params["outputFilename"] as? String) ?? (params["outputPath"] as? String) ?? "muxed.mp4"
                 let outName = URL(fileURLWithPath: rawOut.hasPrefix("@temp/") ? resolveTempOrDocsPath(rawOut, docsDir: docsDir).path : rawOut).lastPathComponent
                 let taskId = (params["taskId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
                 let deleteInputs = (params["deleteInputs"] as? Bool) == true
+                let muxSession = ProfileNetworkSessions.shared.session(for: profile)
                 Task {
-                    let res = await PluginMediaMuxer.mux(videoUrl: vUrl, audioUrl: aUrl, headers: params["headers"] as? [String: String], outputFilename: outName)
+                    let res = await PluginMediaMuxer.mux(videoUrl: vUrl, audioUrl: aUrl, headers: params["headers"] as? [String: String], outputFilename: outName, session: muxSession)
                     if res.ok && deleteInputs {
-                        let allowedRoots = [self.pluginTempDir.standardizedFileURL.path, docsDir.standardizedFileURL.path]
-                        for candidate in [vUrl, aUrl].compactMap({ $0 }) where candidate.isFileURL {
-                            let stdPath = candidate.standardizedFileURL.path
-                            if allowedRoots.contains(where: { stdPath.hasPrefix($0) }) {
-                                try? FileManager.default.removeItem(at: candidate)
-                            }
+                        for candidate in [vUrl, aUrl].compactMap({ $0 })
+                        where DownloadPaths.isContained(candidate, in: [self.pluginTempDir, docsDir]) {
+                            try? FileManager.default.removeItem(at: candidate)
                         }
                     }
                     if res.ok && !taskId.isEmpty {
@@ -2395,7 +2436,8 @@ private struct SidebarPluginWebView: UIViewRepresentable {
                 }
             }
 
-            var activeSession = URLSession.shared
+            var activeSession = ProfileNetworkSessions.shared.session(for: profile)
+            var usesOneOffProxySession = false
             if let proxyRule = (params["proxy"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !proxyRule.isEmpty {
                 guard hasPerm("kernel.session") && plugin.kernelGranted == true else {
                     return reply(id, ok: false, error: "Kernel permission kernel.session requires explicit user authorization", code: "ERR_KERNEL_PERMISSION_LOCKED")
@@ -2414,6 +2456,7 @@ private struct SidebarPluginWebView: UIViewRepresentable {
                         cfg.proxyConfigurations = [ProxyConfiguration(httpCONNECTProxy: endpoint, tlsOptions: nil)]
                     }
                     activeSession = URLSession(configuration: cfg)
+                    usesOneOffProxySession = true
                 }
             }
 
@@ -2445,7 +2488,9 @@ private struct SidebarPluginWebView: UIViewRepresentable {
             let rt = (params["responseType"] as? String ?? "").lowercased()
             let requestId = (params["requestId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             let task = activeSession.dataTask(with: req) { data, response, err in
-                if !requestId.isEmpty { self.activeNetTasks.removeValue(forKey: requestId) }
+                if !requestId.isEmpty {
+                    DispatchQueue.main.async { self.activeNetTasks.removeValue(forKey: requestId) }
+                }
                 if let err {
                     return self.reply(id, ok: false, error: err.localizedDescription)
                 }
@@ -2478,6 +2523,10 @@ private struct SidebarPluginWebView: UIViewRepresentable {
             }
             if !requestId.isEmpty { activeNetTasks[requestId] = task }
             task.resume()
+            if usesOneOffProxySession {
+                // One-off proxy sessions are never reused; release them once the task ends.
+                activeSession.finishTasksAndInvalidate()
+            }
         }
     }
 
